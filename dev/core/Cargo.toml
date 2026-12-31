@@ -1,6 +1,6 @@
 [package]
 name = "olea-core"
-version = "4.0.2"
+version = "7.2.0"
 edition = "2021"
 description = "User-mode Bluetooth LE Audio host stack with full control over LC3 stream configuration"
 

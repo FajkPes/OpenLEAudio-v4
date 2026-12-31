@@ -206,6 +206,21 @@ pub const KNOBS: &[Knob] = &[
         description: "gain before encoding; 0 is silent, 1.0 is unchanged, and 2.0 is maximum boost",
     },
     Knob {
+        key: "eq_enabled",
+        scope: ApplyScope::Immediately,
+        description: "enable or bypass the 8-band real-time playback equalizer",
+    },
+    Knob {
+        key: "eq_smooth",
+        scope: ApplyScope::Immediately,
+        description: "couple neighboring equalizer bands with 2x distance falloff while dragging",
+    },
+    Knob {
+        key: "eq_bands",
+        scope: ApplyScope::Immediately,
+        description: "8-band equalizer gains in dB (60, 150, 400, 1k, 2.4k, 5k, 10k, 16k Hz) from -12 to +12",
+    },
+    Knob {
         key: "idle_timeout_min",
         scope: ApplyScope::OnReconnect,
         description: "release the audio endpoints and ISO channels after this much silence while keeping the encrypted Bluetooth link; resuming then rebuilds the stream, and 0 disables automatic release",
@@ -216,6 +231,10 @@ pub const KNOBS: &[Knob] = &[
         description: "pause between audio recovery attempts in seconds; setup time is additional" },
     Knob { key: "audio_recovery_window_min", scope: ApplyScope::Immediately,
         description: "audio recovery time limit in minutes; 0 retries until canceled or the Bluetooth link ends" },
+    Knob { key: "weak_signal_pause_enabled", scope: ApplyScope::Immediately,
+        description: "pause audio channels (CIS) when signal drops below the configured dBm threshold while keeping Bluetooth connected, and resume cleanly when signal recovers; off by default" },
+    Knob { key: "weak_signal_pause_dbm", scope: ApplyScope::Immediately,
+        description: "signal strength threshold in dBm (-95 to -65) at which weak-signal audio pause engages; resumes at +6 dB stronger signal" },
     Knob { key: "acl_phy", scope: ApplyScope::OnReconnect,
         description: "control link PHY preference: auto permits 1M and 2M; independent of audio CIS PHY" },
     Knob {
@@ -295,7 +314,7 @@ impl Settings {
     /// Version 6 removed `winning_variant`, written by the compatibility
     /// profile that tried six stream shapes in turn. The profile is gone; a file
     /// still naming a shape that no longer exists is only confusing.
-    pub const VERSION: &'static str = "13";
+    pub const VERSION: &'static str = "15";
 
     /// The defaults, which is also what the reset button restores.
     pub fn defaults() -> Self {
@@ -307,8 +326,8 @@ impl Settings {
         settings.set("frame_ms", "10");
         settings.set("octets", "120");
         settings.set("phy", "1M");
-        settings.set("retransmissions", "13");
-        settings.set("max_latency_ms", "95");
+        settings.set("retransmissions", "6");
+        settings.set("max_latency_ms", "60");
         settings.set("presentation_delay_ms", "40");
         settings.set("audio_mode", "stereo");
         settings.set("media_controls_enabled", "true");
@@ -357,10 +376,15 @@ impl Settings {
         settings.set("multipoint_yield_enabled", "false");
         settings.set("command_style", "class-device");
         settings.set("gain", "1.0");
+        settings.set("eq_enabled", "true");
+        settings.set("eq_smooth", "true");
+        settings.set("eq_bands", "0,0,0,0,0,0,0,0");
         settings.set("idle_timeout_min", "0");
         settings.set("audio_recovery_enabled", "true");
         settings.set("audio_recovery_interval_s", "2");
         settings.set("audio_recovery_window_min", "0");
+        settings.set("weak_signal_pause_enabled", "false");
+        settings.set("weak_signal_pause_dbm", "-80");
         settings.set("acl_phy", "1M");
         settings.set("reconnect_enabled", "true");
         settings.set("reconnect_interval_s", "1");
@@ -461,6 +485,19 @@ impl Settings {
         settings
     }
 
+    fn migrate_v5_2(stored: &mut Self) {
+        if stored.number("retransmissions").unwrap_or(13.0) >= 6.0
+            && stored.number("max_latency_ms").unwrap_or(95.0) <= 25.0
+        {
+            stored.set("max_latency_ms", "95");
+        }
+        if stored.get("audio_recovery_enabled").is_none()
+            || stored.get("audio_recovery_enabled") == Some("false")
+        {
+            stored.set("audio_recovery_enabled", "true");
+        }
+    }
+
     /// Loads from disk, falling back to the defaults if there is nothing there.
     pub fn load(path: &std::path::Path) -> Self {
         match std::fs::read_to_string(path) {
@@ -472,6 +509,22 @@ impl Settings {
                     if stored.get("preset") == Some("google") {
                         stored.set("preset", "range");
                         stored.set("phy", "1M");
+                    }
+                    Self::migrate_v5_2(&mut stored);
+                    stored.set("version", Self::VERSION);
+                    let _ = stored.save(path);
+                } else if stored.get("version") == Some("13") {
+                    Self::migrate_v5_2(&mut stored);
+                    stored.set("version", Self::VERSION);
+                    let _ = stored.save(path);
+                } else if stored.get("version") == Some("14") {
+                    if stored.get("preset") != Some("custom") {
+                        stored.set("octets", "120");
+                        stored.set("retransmissions", "13");
+                        stored.set("max_latency_ms", "95");
+                    }
+                    if stored.get("link_timeout_s") == Some("20") {
+                        stored.set("link_timeout_s", "10");
                     }
                     stored.set("version", Self::VERSION);
                     let _ = stored.save(path);
@@ -535,7 +588,7 @@ version = 1
         std::fs::write(&path, stale).unwrap();
 
         let loaded = Settings::load(&path);
-        assert_eq!(loaded.number("retransmissions"), Some(13.0));
+        assert_eq!(loaded.number("retransmissions"), Some(6.0));
         assert_eq!(loaded.get("version"), Some(Settings::VERSION));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), loaded.to_text());
 
@@ -654,5 +707,28 @@ mod v4_regressions {
         assert_eq!(settings.get("acl_phy"),Some("1M"));
         assert_eq!(settings.bool("audio_recovery_enabled"),Some(true));
         assert_eq!(settings.bool("reconnect_enabled"),Some(true));
+    }
+
+    #[test]
+    fn v13_migration_fixes_starved_latency_and_enables_audio_recovery_preserving_custom_choices() {
+        let path = std::env::temp_dir().join(format!("olea-v52-migration-{}.txt", std::process::id()));
+        std::fs::write(
+            &path,
+            "version = 13\npreset = custom\nphy = 1M\noctets = 120\nframe_ms = 10\nretransmissions = 13\nmax_latency_ms = 20\naudio_recovery_enabled = false\nrun_in_background = true\n",
+        ).unwrap();
+        let settings = Settings::load(&path);
+        assert_eq!(settings.get("preset"), Some("custom"));
+        assert_eq!(settings.get("octets"), Some("120"));
+        assert_eq!(settings.get("max_latency_ms"), Some("95"));
+        assert_eq!(settings.bool("audio_recovery_enabled"), Some(true));
+        assert_eq!(settings.bool("run_in_background"), Some(true));
+        assert_eq!(settings.get("version"), Some(Settings::VERSION));
+        // A user who subsequently turns audio_recovery_enabled off on v14 must not have it overwritten.
+        let mut updated = settings.clone();
+        updated.set("audio_recovery_enabled", "false");
+        updated.save(&path).unwrap();
+        let reloaded = Settings::load(&path);
+        assert_eq!(reloaded.bool("audio_recovery_enabled"), Some(false));
+        let _ = std::fs::remove_file(path);
     }
 }

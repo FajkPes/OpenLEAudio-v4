@@ -11,7 +11,7 @@ public enum Visibility { Visible, Collapsed }
 public static class Loc { public static string T(string key) => key; }
 public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
 {
-    public string Address { get; init; } = "";
+    public string Address { get; set; } = "";
 
     /// <summary>What the row is called, never empty.</summary>
     /// <remarks>
@@ -24,17 +24,17 @@ public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
     public string Name
     {
         get => string.IsNullOrWhiteSpace(_name) ? Address : _name;
-        init => _name = value;
+        set => _name = value;
     }
 
-    private readonly string _name = "";
-    public bool Paired { get; init; }
-    public bool LeAudio { get; init; }
-    public bool Connected { get; init; }
-    public bool Streaming { get; init; }
-    public bool Connecting { get; init; }
+    private string _name = "";
+    public bool Paired { get; set; }
+    public bool LeAudio { get; set; }
+    public bool Connected { get; set; }
+    public bool Streaming { get; set; }
+    public bool Connecting { get; set; }
     private int _rssi;
-    public int Rssi { get => _rssi; init => _rssi = value; }
+    public int Rssi { get => _rssi; set => _rssi = value; }
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
     public void UpdateSignal(int rssi)
@@ -43,6 +43,27 @@ public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
         _rssi = rssi;
         PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(Signal)));
     }
+
+    public void ApplyFrom(DeviceRow other)
+    {
+        if (_name == other._name && Paired == other.Paired && LeAudio == other.LeAudio &&
+            Connected == other.Connected && Streaming == other.Streaming &&
+            Connecting == other.Connecting && _rssi == other._rssi)
+        {
+            return;
+        }
+        _name = other._name;
+        Paired = other.Paired;
+        LeAudio = other.LeAudio;
+        Connected = other.Connected;
+        Streaming = other.Streaming;
+        Connecting = other.Connecting;
+        _rssi = other._rssi;
+        NotifyAll();
+    }
+
+    public void NotifyAll() =>
+        PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(string.Empty));
 
     /// <summary>Segoe Fluent Icons: a speaker for audio, the Bluetooth mark otherwise.</summary>
     public string Glyph => LeAudio ? "\uE767" : "\uE702";
@@ -63,7 +84,8 @@ public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
     /// A known device is connected; an unknown one is paired. Saying "Connect"
     /// for something that will run a full key exchange loses the user's trust.
     /// </summary>
-    public string ActionLabel => Connected ? Loc.T("device.disconnect") : Paired ? Loc.T("device.connect") : Loc.T("device.pair");
+    public string ActionLabel => Connected ? Loc.T("device.disconnect") : Connecting ? Loc.T("device.cancel") : Paired ? Loc.T("device.connect") : Loc.T("device.pair");
+    public bool CanUnpair => !Connected && !Connecting;
     public string UnpairLabel => Loc.T("devices.unpair");
     public string StarGlyph => FavoriteDevices.Contains(Address) ? "★" : "☆";
     public string StarHint => Loc.T("device.star_hint");
@@ -107,6 +129,7 @@ public class Program {
     private readonly ObservableCollection<DeviceRow> _found = new();
     private readonly ObservableCollection<DeviceRow> _paired = new();
     private readonly Dictionary<string,string> _discoveredNames = new(StringComparer.OrdinalIgnoreCase);
+    private string? _connectedAddress;
     private static string Text(JsonElement j, string key) => j.GetProperty(key).GetString() ?? "";
     private void Report(string address, string name, int rssi = -50, bool le = false) {
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(new { address, name, rssi, leAudio=le, paired=false }));
@@ -173,7 +196,8 @@ public class Program {
             name: name,
             rssi: message.GetProperty("rssi").GetInt32(),
             leAudio: message.GetProperty("leAudio").GetBoolean() || existing?.LeAudio == true,
-            paired: message.GetProperty("paired").GetBoolean() || existing?.Paired == true);
+            paired: message.GetProperty("paired").GetBoolean() || existing?.Paired == true,
+            connected: AddressesMatch(address, _connectedAddress ?? "") || existing?.Connected == true);
 
         if (existing is not null)
         {
@@ -181,14 +205,15 @@ public class Program {
             // Most advertisements only change RSSI. Update that text in place,
             // preserving the row, hover/focus and the button under the pointer.
             if (existing.Name == newRow.Name && existing.LeAudio == newRow.LeAudio &&
-                existing.Paired == newRow.Paired)
+                existing.Paired == newRow.Paired && existing.Connected == newRow.Connected)
             {
                 existing.UpdateSignal(newRow.Rssi);
                 return;
             }
-            _found[oldIndex] = newRow;
-            if (Rank(existing) == Rank(newRow)) return;
-            var target = _found.Take(oldIndex).Count(row => Rank(row) <= Rank(newRow));
+            var oldRank = Rank(existing);
+            existing.ApplyFrom(newRow);
+            if (oldRank == Rank(existing)) return;
+            var target = _found.Take(oldIndex).Count(row => Rank(row) <= Rank(existing));
             if (target != oldIndex) _found.Move(oldIndex, target);
             return;
         }
@@ -225,7 +250,8 @@ public class Program {
                         current.Paired == updated.Paired && current.Connected == updated.Connected &&
                         current.Connecting == updated.Connecting && current.Streaming == updated.Streaming)
                         current.UpdateSignal(updated.Rssi);
-                    else list[i] = updated;
+                    else
+                        current.ApplyFrom(updated);
                 }
             }
         }

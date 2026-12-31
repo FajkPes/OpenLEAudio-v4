@@ -36,6 +36,9 @@ pub mod op {
     pub const LE_SET_HOST_FEATURE: u16 = opcode(ogf::LE_CONTROLLER, 0x0074);
     pub const LE_READ_BUFFER_SIZE_V2: u16 = opcode(ogf::LE_CONTROLLER, 0x0060);
     pub const LE_READ_LOCAL_FEATURES: u16 = opcode(ogf::LE_CONTROLLER, 0x0003);
+    pub const LE_SET_DATA_LENGTH: u16 = opcode(ogf::LE_CONTROLLER, 0x0022);
+    pub const LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH: u16 = opcode(ogf::LE_CONTROLLER, 0x0024);
+    pub const LE_READ_MAXIMUM_DATA_LENGTH: u16 = opcode(ogf::LE_CONTROLLER, 0x002F);
     pub const LE_SET_SCAN_PARAMETERS: u16 = opcode(ogf::LE_CONTROLLER, 0x000B);
     pub const LE_SET_SCAN_ENABLE: u16 = opcode(ogf::LE_CONTROLLER, 0x000C);
     pub const LE_CREATE_CONNECTION: u16 = opcode(ogf::LE_CONTROLLER, 0x000D);
@@ -50,6 +53,7 @@ pub mod op {
     pub const LE_LTK_REQUEST_REPLY: u16 = opcode(ogf::LE_CONTROLLER, 0x001A);
 
     // LE Audio: isochronous channels.
+    pub const LE_READ_ISO_TX_SYNC: u16 = opcode(ogf::LE_CONTROLLER, 0x0061);
     pub const LE_SET_CIG_PARAMETERS: u16 = opcode(ogf::LE_CONTROLLER, 0x0062);
     pub const LE_CREATE_CIS: u16 = opcode(ogf::LE_CONTROLLER, 0x0064);
     pub const LE_REMOVE_CIG: u16 = opcode(ogf::LE_CONTROLLER, 0x0065);
@@ -76,6 +80,7 @@ pub mod subevt {
     pub const EXTENDED_ADVERTISING_REPORT: u8 = 0x0D;
     pub const CIS_ESTABLISHED: u8 = 0x19;
     pub const CIS_REQUEST: u8 = 0x1A;
+    pub const TRANSMIT_POWER_REPORTING: u8 = 0x21;
 }
 
 /// A 48-bit Bluetooth device address, stored in transmission order.
@@ -209,6 +214,85 @@ impl Event {
         address.copy_from_slice(&self.params[6..12]);
         Some((status, handle, BdAddr(address)))
     }
+
+    /// Initial ACL connection timing from LE (Enhanced) Connection Complete.
+    pub fn connection_timing(&self) -> Option<AclConnectionTiming> {
+        let offset = match self.subevent()? {
+            subevt::ENHANCED_CONNECTION_COMPLETE if self.params.len() >= 30 => 24,
+            subevt::CONNECTION_COMPLETE if self.params.len() >= 18 => 12,
+            _ => return None,
+        };
+        if self.params[1] != 0x00 {
+            return None;
+        }
+        Some(AclConnectionTiming {
+            interval_units: u16::from_le_bytes([self.params[offset], self.params[offset + 1]]),
+            latency: u16::from_le_bytes([self.params[offset + 2], self.params[offset + 3]]),
+            supervision_timeout_units: u16::from_le_bytes([
+                self.params[offset + 4],
+                self.params[offset + 5],
+            ]),
+        })
+    }
+}
+
+/// Active ACL timing parameters reported by the Bluetooth controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AclConnectionTiming {
+    /// Connection interval in 1.25 ms units.
+    pub interval_units: u16,
+    /// Peripheral latency in connection events.
+    pub latency: u16,
+    /// Supervision timeout in 10 ms units.
+    pub supervision_timeout_units: u16,
+}
+
+impl AclConnectionTiming {
+    pub fn interval_ms(self) -> f32 {
+        f32::from(self.interval_units) * 1.25
+    }
+
+    pub fn supervision_timeout_ms(self) -> u32 {
+        u32::from(self.supervision_timeout_units) * 10
+    }
+}
+
+/// Human-readable name for a Bluetooth LE PHY identifier (1=1M, 2=2M, 3=Coded).
+pub fn phy_name(phy: u8) -> &'static str {
+    match phy {
+        0x01 => "1M",
+        0x02 => "2M",
+        0x03 => "Coded",
+        _ => "unknown",
+    }
+}
+
+/// Controller-reported parameters from `HCI_LE_CIS_Established` (Core 5.2+ Vol 4 Part E 7.7.65.25).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CisEstablishedInfo {
+    pub status: u8,
+    pub handle: u16,
+    pub cig_sync_delay_us: u32,
+    pub cis_sync_delay_us: u32,
+    pub transport_latency_c_to_p_us: u32,
+    pub transport_latency_p_to_c_us: u32,
+    pub phy_c_to_p: u8,
+    pub phy_p_to_c: u8,
+    pub nse: u8,
+    pub bn_c_to_p: u8,
+    pub bn_p_to_c: u8,
+    pub ft_c_to_p: u8,
+    pub ft_p_to_c: u8,
+    pub max_pdu_c_to_p: u16,
+    pub max_pdu_p_to_c: u16,
+    /// ISO interval in 1.25 ms units.
+    pub iso_interval_units: u16,
+}
+
+impl CisEstablishedInfo {
+    pub fn iso_interval_us(self) -> u32 {
+        u32::from(self.iso_interval_units) * 1250
+    }
 }
 
 /// Controller identity, from Read Local Version Information.
@@ -281,6 +365,65 @@ pub fn read_rssi(handle: u16) -> Vec<u8> {
 /// is visible here and nowhere else.
 pub fn le_read_iso_link_quality(cis_handle: u16) -> Vec<u8> {
     command(op::LE_READ_ISO_LINK_QUALITY, &cis_handle.to_le_bytes())
+}
+
+/// Reads the controller's hardware TX timestamp and sequence number for one CIS
+/// (`HCI_LE_Read_ISO_TX_Sync`, Core 5.2+ Vol 4 Part E 7.8.96).
+pub fn le_read_iso_tx_sync(cis_handle: u16) -> Vec<u8> {
+    command(op::LE_READ_ISO_TX_SYNC, &cis_handle.to_le_bytes())
+}
+
+/// Hardware TX synchronization snapshot returned by `HCI_LE_Read_ISO_TX_Sync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsoTxSync {
+    pub handle: u16,
+    pub sequence_number: u16,
+    pub tx_timestamp_us: u32,
+    pub time_offset_us: u32,
+}
+
+/// Parses `LE_Read_ISO_TX_Sync` Command Complete return parameters:
+/// `status(1) handle(2) seq(2) tx_timestamp(4) time_offset(3)`.
+pub fn parse_iso_tx_sync(params: &[u8]) -> Option<IsoTxSync> {
+    if params.len() < 12 || params[0] != 0x00 {
+        return None;
+    }
+    let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+    let sequence_number = u16::from_le_bytes([params[3], params[4]]);
+    let tx_timestamp_us = u32::from_le_bytes([params[5], params[6], params[7], params[8]]);
+    let time_offset_us = u32::from_le_bytes([params[9], params[10], params[11], 0]);
+    Some(IsoTxSync {
+        handle,
+        sequence_number,
+        tx_timestamp_us,
+        time_offset_us,
+    })
+}
+
+/// Computes inter-ear dual-CIS phase skew in whole ISO frames.
+///
+/// Both CISes in a CIG share the same CIG reference clock. When Left and Right
+/// carry the same audio frame in the same CIG event, `skew == 0`.
+/// - `skew > 0`: Left is playing `skew` ISO frames LATER than Right (Right needs
+///   `skew` silent alignment frames so subsequent stereo frames land together).
+/// - `skew < 0`: Right is playing `|skew|` ISO frames LATER than Left (Left needs
+///   `|skew|` silent alignment frames).
+///
+/// `expected_seq_offset` is `left_seq - right_seq` for identical audio frames
+/// (0 initially; changes when silent alignment frames are inserted on one ear).
+pub fn stereo_phase_skew_frames(
+    left: IsoTxSync,
+    right: IsoTxSync,
+    iso_interval_us: u32,
+    expected_seq_offset: i32,
+) -> i32 {
+    if iso_interval_us == 0 {
+        return 0;
+    }
+    let ts_diff_us = left.tx_timestamp_us.wrapping_sub(right.tx_timestamp_us) as i32;
+    let ts_frames = (ts_diff_us as f64 / iso_interval_us as f64).round() as i32;
+    let seq_diff = left.sequence_number.wrapping_sub(right.sequence_number) as i16 as i32;
+    ts_frames - (seq_diff - expected_seq_offset)
 }
 
 /// What the controller knows about one isochronous channel.
@@ -368,6 +511,56 @@ pub fn le_set_event_mask() -> Vec<u8> {
 
 pub fn le_read_local_features() -> Vec<u8> {
     command(op::LE_READ_LOCAL_FEATURES, &[])
+}
+
+/// Reads the controller's maximum supported LE ACL payload length and TX time.
+pub fn le_read_maximum_data_length() -> Vec<u8> {
+    command(op::LE_READ_MAXIMUM_DATA_LENGTH, &[])
+}
+
+/// Parses `LE_Read_Maximum_Data_Length` return parameters: `(max_tx_octets, max_tx_time)`.
+pub fn parse_max_data_length(params: &[u8]) -> Option<(u16, u16)> {
+    if params.len() < 5 || params[0] != 0x00 {
+        return None;
+    }
+    let octets = u16::from_le_bytes([params[1], params[2]]);
+    let time_us = u16::from_le_bytes([params[3], params[4]]);
+    (octets >= 27 && time_us >= 328).then_some((octets, time_us))
+}
+
+/// Sets the controller's suggested default LE ACL payload length and TX time
+/// for new connections (Core 4.2+ Vol 4 Part E 7.8.34), matching Windows BthPort.
+pub fn le_write_suggested_default_data_length(octets: u16, time_us: u16) -> Vec<u8> {
+    let mut params = Vec::with_capacity(4);
+    params.extend_from_slice(&octets.clamp(27, 251).to_le_bytes());
+    params.extend_from_slice(&time_us.clamp(328, 17_040).to_le_bytes());
+    command(op::LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH, &params)
+}
+
+/// Requests the controller to immediately negotiate longer LE ACL data packets
+/// (Data Length Extension, Core 4.2+ Vol 4 Part E 7.8.33) on an active connection.
+pub fn le_set_data_length(handle: u16, octets: u16, time_us: u16) -> Vec<u8> {
+    let mut params = Vec::with_capacity(6);
+    params.extend_from_slice(&handle.to_le_bytes());
+    params.extend_from_slice(&octets.clamp(27, 251).to_le_bytes());
+    params.extend_from_slice(&time_us.clamp(328, 17_040).to_le_bytes());
+    command(op::LE_SET_DATA_LENGTH, &params)
+}
+
+/// Parses LE Data Length Change (`subevent 0x07`):
+/// `(handle, max_tx_octets, max_tx_time_us, max_rx_octets, max_rx_time_us)`.
+pub fn parse_data_length_change(event: &Event) -> Option<(u16, u16, u16, u16, u16)> {
+    if event.subevent()? != 0x07 || event.params.len() < 11 {
+        return None;
+    }
+    let p = &event.params;
+    Some((
+        u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
+        u16::from_le_bytes([p[3], p[4]]),
+        u16::from_le_bytes([p[5], p[6]]),
+        u16::from_le_bytes([p[7], p[8]]),
+        u16::from_le_bytes([p[9], p[10]]),
+    ))
 }
 
 /// Passive scan. Interval and window are in 0.625 ms units.
@@ -486,6 +679,46 @@ pub fn le_set_phy(handle: u16, preference: u8) -> Vec<u8> {
     command(op::LE_SET_PHY, &params)
 }
 
+/// Reads the currently active TX and RX PHY on an ACL connection handle.
+pub fn le_read_phy(handle: u16) -> Vec<u8> {
+    command(op::LE_READ_PHY, &handle.to_le_bytes())
+}
+
+/// Parses Command Complete return parameters for `LE_Read_PHY`: `(handle, tx_phy, rx_phy)`.
+pub fn parse_read_phy(return_params: &[u8]) -> Option<(u16, u8, u8)> {
+    if return_params.len() < 5 || return_params[0] != 0x00 {
+        return None;
+    }
+    let handle = u16::from_le_bytes([return_params[1], return_params[2]]) & 0x0FFF;
+    Some((handle, return_params[3], return_params[4]))
+}
+
+/// Parses LE Connection Update Complete (`subevent 0x03`): `(handle, status, timing)`.
+pub fn parse_connection_update_complete(event: &Event) -> Option<(u16, u8, AclConnectionTiming)> {
+    if event.subevent()? != 0x03 || event.params.len() < 10 {
+        return None;
+    }
+    let p = &event.params;
+    Some((
+        u16::from_le_bytes([p[2], p[3]]) & 0x0FFF,
+        p[1],
+        AclConnectionTiming {
+            interval_units: u16::from_le_bytes([p[4], p[5]]),
+            latency: u16::from_le_bytes([p[6], p[7]]),
+            supervision_timeout_units: u16::from_le_bytes([p[8], p[9]]),
+        },
+    ))
+}
+
+/// Parses LE PHY Update Complete (`subevent 0x0C`): `(handle, status, tx_phy, rx_phy)`.
+pub fn parse_phy_update_complete(event: &Event) -> Option<(u16, u8, u8, u8)> {
+    if event.subevent()? != 0x0C || event.params.len() < 6 {
+        return None;
+    }
+    let p = &event.params;
+    Some((u16::from_le_bytes([p[2], p[3]]) & 0x0FFF, p[1], p[4], p[5]))
+}
+
 pub fn link_update_summary(event: &Event) -> Option<String> {
     if let Some((opcode, params)) = event.command_complete() {
         if matches!(opcode, 0x2020 | 0x2021) && params.first().is_some_and(|status| *status != 0) {
@@ -502,8 +735,12 @@ pub fn link_update_summary(event: &Event) -> Option<String> {
         0x03 if p.len() >= 10 => Some(format!("ACL {:#06x} parameter update: status {:#04x}, interval {:.2} ms, latency {}, timeout {} ms",
             u16::from_le_bytes([p[2], p[3]]), p[1], f32::from(u16::from_le_bytes([p[4],p[5]]))*1.25,
             u16::from_le_bytes([p[6],p[7]]), u32::from(u16::from_le_bytes([p[8],p[9]]))*10)),
-        0x0c if p.len() >= 6 => Some(format!("ACL {:#06x} PHY update: status {:#04x}, TX {}, RX {} (1=1M, 2=2M, 3=Coded)",
-            u16::from_le_bytes([p[2],p[3]]), p[1], p[4], p[5])),
+        0x07 if p.len() >= 11 => Some(format!("ACL {:#06x} data length update: TX {} B / {} us, RX {} B / {} us",
+            u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
+            u16::from_le_bytes([p[3], p[4]]), u16::from_le_bytes([p[5], p[6]]),
+            u16::from_le_bytes([p[7], p[8]]), u16::from_le_bytes([p[9], p[10]]))),
+        0x0c if p.len() >= 6 => Some(format!("ACL {:#06x} PHY update: status {:#04x}, TX {}, RX {} ({}/{})",
+            u16::from_le_bytes([p[2],p[3]]), p[1], p[4], p[5], phy_name(p[4]), phy_name(p[5]))),
         _ => None,
     }
 }
@@ -519,7 +756,7 @@ pub fn remote_parameter_reply(event: &Event) -> Option<Vec<u8>> {
     };
     if parameters.valid() {
         let update = le_connection_update(handle, parameters.interval_min, parameters.interval_max,
-            parameters.latency, parameters.supervision_timeout);
+            parameters.latency, parameters.supervision_timeout.max(min_supervision_timeout()));
         Some(command(0x2020, &update[3..]))
     } else {
         let mut reply = handle.to_le_bytes().to_vec(); reply.push(0x3b);
@@ -533,6 +770,56 @@ pub fn remote_parameter_reply(event: &Event) -> Option<Vec<u8>> {
 /// interval: the timeout must exceed twice the maximum interval, and a
 /// controller answers an impossible pair with "invalid HCI parameters" rather
 /// than with anything that names the offending number.
+static MIN_SUPERVISION_TIMEOUT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static PROTECT_ACTIVE_ACL_INTERVAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_min_supervision_timeout(timeout: u16) {
+    MIN_SUPERVISION_TIMEOUT.store(clamp_supervision(timeout), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn min_supervision_timeout() -> u16 {
+    MIN_SUPERVISION_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_protect_active_acl_interval(protect: bool) {
+    PROTECT_ACTIVE_ACL_INTERVAL.store(protect, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn protect_active_acl_interval() -> bool {
+    PROTECT_ACTIVE_ACL_INTERVAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clamps a peer-requested L2CAP connection interval during active audio playback
+/// so headphones requesting 60 ms (`0x0030`, which is an exact integer multiple of
+/// both 10 ms and 7.5 ms ISO intervals and cuts ACL frequency-hopping keepalives by 3x)
+/// stay on our anti-collision `17.5-22.5 ms` (`0x000E..0x0012`) range.
+pub fn effective_l2cap_interval(interval_min: u16, interval_max: u16) -> (u16, u16) {
+    if protect_active_acl_interval() && interval_max > 0x0012 {
+        (0x000E, 0x0012)
+    } else {
+        (interval_min, interval_max)
+    }
+}
+
+pub fn remote_parameter_reply_with_min_timeout(event: &Event, min_supervision_timeout: u16) -> Option<Vec<u8>> {
+    if event.subevent() != Some(0x06) || event.params.len() != 11 { return None; }
+    let p = &event.params;
+    let handle = u16::from_le_bytes([p[1],p[2]]);
+    let parameters = crate::l2cap::ConnectionParameters {
+        interval_min: u16::from_le_bytes([p[3],p[4]]), interval_max: u16::from_le_bytes([p[5],p[6]]),
+        latency: u16::from_le_bytes([p[7],p[8]]), supervision_timeout: u16::from_le_bytes([p[9],p[10]]),
+    };
+    if parameters.valid() {
+        let timeout = parameters.supervision_timeout.max(min_supervision_timeout);
+        let update = le_connection_update(handle, parameters.interval_min, parameters.interval_max,
+            parameters.latency, timeout);
+        Some(command(0x2020, &update[3..]))
+    } else {
+        let mut reply = handle.to_le_bytes().to_vec(); reply.push(0x3b);
+        Some(command(0x2021, &reply))
+    }
+}
+
 pub fn clamp_supervision(timeout: u16) -> u16 {
     timeout.clamp(0x000A, 0x0C80)
 }
@@ -557,8 +844,10 @@ pub fn le_extended_create_connection(
     params.push(0x01); // initiating PHYs: LE 1M
 
     // One set of parameters per PHY named above.
+    // 100% initiator scan duty cycle (window == interval = 22.5 ms) halves
+    // connection latency while keeping the proven 30 ms ACL interval.
     params.extend_from_slice(&0x0024u16.to_le_bytes()); // scan interval 22.5 ms
-    params.extend_from_slice(&0x0012u16.to_le_bytes()); // scan window 11.25 ms
+    params.extend_from_slice(&0x0024u16.to_le_bytes()); // scan window 22.5 ms (100% duty)
     params.extend_from_slice(&0x0018u16.to_le_bytes()); // interval min 30 ms
     params.extend_from_slice(&0x0018u16.to_le_bytes()); // interval max 30 ms
     params.extend_from_slice(&0x0000u16.to_le_bytes()); // latency
@@ -570,6 +859,50 @@ pub fn le_extended_create_connection(
 }
 
 /// Cancels a connection attempt that is taking too long.
+/// Fast-connect variants with 100% scan duty cycle and 15-30 ms initial connection interval.
+pub fn le_create_connection_fast(
+    peer: BdAddr,
+    peer_address_type: u8,
+    supervision_timeout: u16,
+) -> Vec<u8> {
+    let mut params = Vec::with_capacity(25);
+    params.extend_from_slice(&0x0030u16.to_le_bytes()); // scan interval 30 ms
+    params.extend_from_slice(&0x0030u16.to_le_bytes()); // scan window 30 ms (100% duty cycle)
+    params.push(0x00);
+    params.push(peer_address_type);
+    params.extend_from_slice(&peer.0);
+    params.push(0x00);
+    params.extend_from_slice(&0x000Eu16.to_le_bytes()); // interval min 17.5 ms (coprime with 7.5 & 10 ms ISO)
+    params.extend_from_slice(&0x0012u16.to_le_bytes()); // interval max 22.5 ms (anti-collision + more AFH hops)
+    params.extend_from_slice(&0x0000u16.to_le_bytes());
+    params.extend_from_slice(&clamp_supervision(supervision_timeout).to_le_bytes());
+    params.extend_from_slice(&0x0000u16.to_le_bytes());
+    params.extend_from_slice(&0x0000u16.to_le_bytes());
+    command(op::LE_CREATE_CONNECTION, &params)
+}
+
+pub fn le_extended_create_connection_fast(
+    peer: BdAddr,
+    peer_address_type: u8,
+    supervision_timeout: u16,
+) -> Vec<u8> {
+    let mut params = Vec::with_capacity(26);
+    params.push(0x00);
+    params.push(0x00);
+    params.push(peer_address_type);
+    params.extend_from_slice(&peer.0);
+    params.push(0x01); // initiating PHYs: LE 1M
+    params.extend_from_slice(&0x0024u16.to_le_bytes()); // scan interval 22.5 ms
+    params.extend_from_slice(&0x0024u16.to_le_bytes()); // scan window 22.5 ms (100% duty cycle)
+    params.extend_from_slice(&0x000Eu16.to_le_bytes()); // interval min 17.5 ms (coprime with 7.5 & 10 ms ISO)
+    params.extend_from_slice(&0x0012u16.to_le_bytes()); // interval max 22.5 ms (anti-collision + more AFH hops)
+    params.extend_from_slice(&0x0000u16.to_le_bytes());
+    params.extend_from_slice(&clamp_supervision(supervision_timeout).to_le_bytes());
+    params.extend_from_slice(&0x0000u16.to_le_bytes());
+    params.extend_from_slice(&0x0000u16.to_le_bytes());
+    command(op::LE_EXTENDED_CREATE_CONNECTION, &params)
+}
+
 pub fn le_create_connection_cancel() -> Vec<u8> {
     command(op::LE_CREATE_CONNECTION_CANCEL, &[])
 }
@@ -646,6 +979,35 @@ pub fn parse_cis_established(event: &Event) -> Option<(u8, u16)> {
     Some((status, handle))
 }
 
+/// Parses the complete 29-byte `LE_CIS_Established` event so upper layers can
+/// verify the actual PHY, transport latency, Flush Timeout (`FT`), `NSE`, `BN`,
+/// `Max_PDU`, and `ISO_Interval` chosen by the controller rather than guessing.
+pub fn parse_cis_established_info(event: &Event) -> Option<CisEstablishedInfo> {
+    if event.subevent()? != subevt::CIS_ESTABLISHED || event.params.len() < 29 {
+        return None;
+    }
+    let p = &event.params;
+    let le24 = |i: usize| u32::from_le_bytes([p[i], p[i + 1], p[i + 2], 0]);
+    Some(CisEstablishedInfo {
+        status: p[1],
+        handle: u16::from_le_bytes([p[2], p[3]]) & 0x0FFF,
+        cig_sync_delay_us: le24(4),
+        cis_sync_delay_us: le24(7),
+        transport_latency_c_to_p_us: le24(10),
+        transport_latency_p_to_c_us: le24(13),
+        phy_c_to_p: p[16],
+        phy_p_to_c: p[17],
+        nse: p[18],
+        bn_c_to_p: p[19],
+        bn_p_to_c: p[20],
+        ft_c_to_p: p[21],
+        ft_p_to_c: p[22],
+        max_pdu_c_to_p: u16::from_le_bytes([p[23], p[24]]),
+        max_pdu_p_to_c: u16::from_le_bytes([p[25], p[26]]),
+        iso_interval_units: u16::from_le_bytes([p[27], p[28]]),
+    })
+}
+
 /// Plain-language name for why a link went away.
 /// How many packets the controller has finished sending, per connection.
 ///
@@ -684,16 +1046,22 @@ pub fn parse_number_of_completed_packets(event: &Event) -> Vec<(u16, u16)> {
 pub fn disconnect_reason(reason: u8) -> &'static str {
     match reason {
         0x08 => "spojeni vyprselo (supervision timeout)",
+        0x0C => "prikaz nepovolen v aktualnim stavu radice",
         0x13 => "protejsek spojeni ukoncil",
         0x14 => "protejsek ukoncil spojeni kvuli nedostatku prostredku",
         0x15 => "protejsek se vypina",
         0x16 => "spojeni ukoncil hostitel",
         0x1A => "protejsek nepodporuje pozadovanou funkci",
+        0x1F => "nespecifikovana chyba radice",
         0x22 => "vyprsel LMP/LL timeout",
-        0x28 => "vyprsel instant",
+        0x28 => "vyprsel instant (kolize casovani LL)",
         0x3B => "nepovolene parametry spojeni",
         0x3D => "spojeni ukonceno kvuli chybam MIC",
         0x3E => "spojeni se nepodarilo navazat",
+        0x42 => "vyprsel casovac inzerce",
+        0x43 => "dosazen limit spojeni",
+        0x44 => "operace zrusena (kolize casovani LL/CIS)",
+        0x45 => "paket prilis dlouhy",
         _ => "viz Core spec Part D",
     }
 }
@@ -1014,7 +1382,7 @@ mod tests {
             le_extended_create_connection(peer, 0x00, 0x01F4),
             vec![
                 0x43, 0x20, 0x1A, 0x00, 0x00, 0x00, 0x9A, 0xB4, 0x72, 0x62, 0xFE, 0x7C, 0x01,
-                0x24, 0x00, 0x12, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00, 0x00, 0xF4, 0x01, 0x00,
+                0x24, 0x00, 0x24, 0x00, 0x18, 0x00, 0x18, 0x00, 0x00, 0x00, 0xF4, 0x01, 0x00,
                 0x00, 0x00, 0x00
             ]
         );
@@ -1151,5 +1519,88 @@ mod connection_management_tests {
         let text = link_update_summary(&event).unwrap();
         assert!(text.contains("TX 1, RX 2"));
         assert!(link_update_summary(&Event { code: 0x3e, params: vec![0x0c] }).is_none());
+        let event = Event { code: 0x3e, params: vec![6,1,0,24,0,24,0,0,0,200,0] };
+        let reply = remote_parameter_reply_with_min_timeout(&event, 1000).unwrap();
+        assert_eq!(u16::from_le_bytes([reply[11], reply[12]]), 1000);
+    }
+
+    #[test]
+    fn cis_established_info_decodes_real_hardware_event() {
+        let raw: [u8; 31] = [
+            0x3E, 0x1D, 0x19, 0x00, 0x17, 0x00, 0xF4, 0x0C, 0x00, 0xF4, 0x0C, 0x00,
+            0x44, 0xD0, 0x00, 0xF4, 0x0C, 0x00, 0x02, 0x02, 0x02, 0x01, 0x00, 0x06,
+            0x01, 0x78, 0x00, 0x00, 0x00, 0x08, 0x00,
+        ];
+        let event = Event::parse(&raw).unwrap();
+        let info = parse_cis_established_info(&event).unwrap();
+        assert_eq!(info.status, 0);
+        assert_eq!(info.handle, 0x0017);
+        assert_eq!(info.cig_sync_delay_us, 3316);
+        assert_eq!(info.cis_sync_delay_us, 3316);
+        assert_eq!(info.transport_latency_c_to_p_us, 53316);
+        assert_eq!(info.phy_c_to_p, 2);
+        assert_eq!(info.phy_p_to_c, 2);
+        assert_eq!(info.nse, 2);
+        assert_eq!(info.bn_c_to_p, 1);
+        assert_eq!(info.ft_c_to_p, 6);
+        assert_eq!(info.max_pdu_c_to_p, 120);
+        assert_eq!(info.iso_interval_units, 8);
+        assert_eq!(info.iso_interval_us(), 10_000);
+        assert_eq!(phy_name(info.phy_c_to_p), "2M");
+        assert_eq!(phy_name(1), "1M");
+    }
+
+    #[test]
+    fn le_data_length_extension_commands_match_spec() {
+        assert_eq!(le_read_maximum_data_length(), vec![0x2F, 0x20, 0x00]);
+        let resp = [0x00, 0xFB, 0x00, 0x48, 0x08, 0xFB, 0x00, 0x48, 0x08];
+        assert_eq!(parse_max_data_length(&resp), Some((251, 2120)));
+        assert_eq!(parse_max_data_length(&[0x01, 0xFB, 0x00, 0x48, 0x08]), None);
+        assert_eq!(
+            le_write_suggested_default_data_length(251, 2120),
+            vec![0x24, 0x20, 0x04, 0xFB, 0x00, 0x48, 0x08]
+        );
+        assert_eq!(
+            le_set_data_length(0x0040, 251, 2120),
+            vec![0x22, 0x20, 0x06, 0x40, 0x00, 0xFB, 0x00, 0x48, 0x08]
+        );
+        let dlc_evt = Event {
+            code: 0x3E,
+            params: vec![0x07, 0x40, 0x00, 0xFB, 0x00, 0x48, 0x08, 0xFB, 0x00, 0x48, 0x08],
+        };
+        assert_eq!(
+            parse_data_length_change(&dlc_evt),
+            Some((0x0040, 251, 2120, 251, 2120))
+        );
+    }
+
+    #[test]
+    fn active_acl_interval_protection_prevents_60ms_peer_slowdown() {
+        set_protect_active_acl_interval(false);
+        assert_eq!(effective_l2cap_interval(0x0030, 0x0030), (0x0030, 0x0030));
+        set_protect_active_acl_interval(true);
+        assert_eq!(effective_l2cap_interval(0x0030, 0x0030), (0x000E, 0x0012));
+        assert_eq!(effective_l2cap_interval(0x000C, 0x000C), (0x000C, 0x000C));
+        set_protect_active_acl_interval(false);
+    }
+
+    #[test]
+    fn iso_tx_sync_parses_and_detects_inter_ear_phase_skew() {
+        assert_eq!(le_read_iso_tx_sync(0x0017), vec![0x61, 0x20, 0x02, 0x17, 0x00]);
+        let left_raw = [0x00, 0x17, 0x00, 0x05, 0x00, 0x20, 0x4E, 0x00, 0x00, 0x00, 0x00, 0x00]; // seq 5, ts 20000
+        let right_raw = [0x00, 0x18, 0x00, 0x05, 0x00, 0x10, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00]; // seq 5, ts 10000
+        let left = parse_iso_tx_sync(&left_raw).unwrap();
+        let right = parse_iso_tx_sync(&right_raw).unwrap();
+        assert_eq!(left.handle, 0x0017);
+        assert_eq!(left.sequence_number, 5);
+        assert_eq!(left.tx_timestamp_us, 20_000);
+        assert_eq!(right.tx_timestamp_us, 10_000);
+        // Left played seq 5 at 20 ms while Right played seq 5 at 10 ms -> Left is +1 frame late.
+        assert_eq!(stereo_phase_skew_frames(left, right, 10_000, 0), 1);
+        // After inserting 1 silent alignment frame on Right (expected_seq_offset = -1) and
+        // both playing at 30 ms (Left seq 6, Right seq 7), audio skew is 0.
+        let aligned_l = IsoTxSync { handle: 0x17, sequence_number: 6, tx_timestamp_us: 30_000, time_offset_us: 0 };
+        let aligned_r = IsoTxSync { handle: 0x18, sequence_number: 7, tx_timestamp_us: 30_000, time_offset_us: 0 };
+        assert_eq!(stereo_phase_skew_frames(aligned_l, aligned_r, 10_000, -1), 0);
     }
 }

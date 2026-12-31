@@ -8,13 +8,15 @@
     <!-- Version 1 stays installed and has to keep working, so the two
          executables must not be confusable. The namespace is unchanged:
          renaming it would touch every source file for no gain. -->
-    <AssemblyName>OpenLEAudio4</AssemblyName>
-    <Version>4.0.2</Version>
-    <AssemblyVersion>4.0.2.0</AssemblyVersion>
-    <FileVersion>4.0.2.0</FileVersion>
-    <InformationalVersion>4.0.2 - Bluetooth flow control and recovery</InformationalVersion>
-    <Product>OpenLEAudio 4</Product>
+    <AssemblyName>OpenLEAudio5</AssemblyName>
+    <Version>7.2.0</Version>
+    <AssemblyVersion>7.2.0.0</AssemblyVersion>
+    <FileVersion>7.2.0.0</FileVersion>
+    <InformationalVersion>7.2.0 - Bulletproof Reconnect, Clean CIG/CIS Teardown &amp; Long-Range Stability</InformationalVersion>
+    <Product>OpenLEAudio 7</Product>
+
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>
@@ -23,8 +25,8 @@
     <!-- Unpackaged and framework-dependent on purpose. The launcher checks and
          installs both Microsoft runtimes before starting this executable. -->
     <WindowsPackageType>None</WindowsPackageType>
-    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
-    <SelfContained>false</SelfContained>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
     <!-- The application itself ships English and Czech. Framework satellite
          assemblies for every other locale only duplicate fallback error text. -->
     <SatelliteResourceLanguages>en;cs</SatelliteResourceLanguages>
@@ -43,6 +45,12 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
     <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="1.8.260804001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\app.ico">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
   <!-- WinUI compiles MainWindow.xaml into this PRI file. The unpackaged

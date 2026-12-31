@@ -493,6 +493,7 @@ fn report(progress: Progress) {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Progress::AclUpdated { .. } | Progress::AclPhyUpdated { .. } => {}
     }
 }
 

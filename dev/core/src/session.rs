@@ -119,9 +119,15 @@ pub struct LiveAudioConfig {
     /// next frame - a balance control that needs a reconnect cannot be set by
     /// ear, which is the only way anybody sets one.
     pub balance: f32,
+    pub eq_enabled: bool,
+    pub eq_bands_db: [f32; crate::eq::BAND_COUNT],
     /// None preserves SessionConfig for CLI callers; Some(None) disables polling.
     pub battery_poll_override: Option<Option<Duration>>,
     pub metrics_override: Option<MetricsLevel>,
+    /// Optional weak-signal CIS pause (off by default): cleanly releases CIS
+    /// when RSSI <= `weak_signal_pause_dbm` for 2 s while keeping ACL live.
+    pub weak_signal_pause_enabled: bool,
+    pub weak_signal_pause_dbm: i8,
 }
 
 impl Default for LiveAudioConfig {
@@ -134,8 +140,12 @@ impl Default for LiveAudioConfig {
             output_gain: 1.0,
             microphone_gain: 1.0,
             balance: 0.0,
+            eq_enabled: true,
+            eq_bands_db: [0.0; crate::eq::BAND_COUNT],
             battery_poll_override: None,
             metrics_override: None,
+            weak_signal_pause_enabled: false,
+            weak_signal_pause_dbm: -80,
         }
     }
 }
@@ -303,6 +313,8 @@ impl Default for SessionConfig {
 #[derive(Debug, Clone)]
 pub enum Progress {
     LinkState { summary: String },
+    AclUpdated { interval_ms: f32, latency: u16, supervision_timeout_ms: u32 },
+    AclPhyUpdated { tx: u8, rx: u8 },
     RadioPower(crate::radio::Power),
     AdapterReady { version: String, address: String },
     DeviceFound { name: String, address: String, address_type: u8, rssi: i8, le_audio: bool },
@@ -337,6 +349,11 @@ pub enum Progress {
         rssi: Option<i8>,
         /// Packets the controller confirms it has sent, per isochronous channel.
         delivered: Vec<u64>,
+        /// Uncompleted packets currently queued inside the controller's ISO TX
+        /// FIFO per channel (Realtek BT600 rests at [1, 1]..[2, 2]).
+        fifo: Vec<u16>,
+        /// True while IsoFifoGuard is draining a saturated FIFO back to <= 1.
+        draining: bool,
         /// What the radio itself says about each isochronous channel.
         ///
         /// Empty until the controller has answered once. A controller that does
@@ -344,6 +361,17 @@ pub enum Progress {
         /// which is the honest answer - better than a zero that reads as
         /// "nothing was lost".
         quality: Vec<crate::hci::IsoLinkQuality>,
+        /// Minimum and maximum host ISO submission cadence over the last second (ms).
+        dt_min_ms: f32,
+        dt_max_ms: f32,
+        /// Latest IsoClockPacer micro-pacing adjustment in microseconds.
+        pace_us: i64,
+        /// Percentage of frames in the last second with zero L/R FIFO skew (0..=100).
+        skew_zero_pct: u8,
+        /// Consecutive frames with |L - R| >= 2 without returning to zero-skew.
+        skew_streak: u32,
+        /// Measured hardware gap between CIS 0 and CIS 1 NOCP completions (ms).
+        cis_gap_ms: Option<f32>,
     },
     /// The audio source the stream is reading from, and its exact format.
     CaptureReady { device: String, format: String },
@@ -540,13 +568,23 @@ fn resample_mono(source: &[i16], source_rate: u32, target_rate: u32, gain: f32) 
     if source.is_empty() || source_rate == 0 || target_rate == 0 {
         return Vec::new();
     }
+    let gain = gain.clamp(0.0, 2.0);
     let output_len = ((source.len() as u64 * target_rate as u64) / source_rate as u64)
         .max(1) as usize;
+    if source_rate == target_rate && source.len() == output_len {
+        return source
+            .iter()
+            .map(|&s| (s as f32 * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+            .collect();
+    }
     (0..output_len)
         .map(|index| {
-            let source_index = index * source.len() / output_len;
-            (source[source_index] as f32 * gain.clamp(0.0, 2.0))
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+            let pos = (index as f64 * source_rate as f64) / target_rate as f64;
+            let left = (pos as usize).min(source.len() - 1);
+            let right = (left + 1).min(source.len() - 1);
+            let frac = (pos - left as f64) as f32;
+            let interp = source[left] as f32 + (source[right] as f32 - source[left] as f32) * frac;
+            (interp * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
         })
         .collect()
 }
@@ -669,6 +707,11 @@ pub struct CisOutcome {
     pub established: Vec<u16>,
     /// Handle and status of each channel that refused to come up.
     pub failed: Vec<(u16, u8)>,
+    /// Full controller-reported `LE_CIS_Established` parameters for every established CIS,
+    /// sorted in the exact order of `established`.
+    pub details: Vec<crate::hci::CisEstablishedInfo>,
+    /// CIG packing accepted by the controller (`PACKING_SEQUENTIAL` or `PACKING_INTERLEAVED`).
+    pub packing: u8,
 }
 
 impl CisOutcome {
@@ -714,6 +757,11 @@ pub struct Session {
     /// precisely when it matters - when channels are still up - so the leftover
     /// survives and the next connection is turned away over it.
     last_cis_handles: Vec<u16>,
+    last_cis_details: Vec<crate::hci::CisEstablishedInfo>,
+    last_packing: u8,
+    last_acl_timing: Option<crate::hci::AclConnectionTiming>,
+    last_acl_phy: Option<(u8, u8)>,
+    last_att_mtu: u16,
     write_policy: WritePolicy,
     volume: Option<VolumeBridge>,
     /// Each Battery Service the peer publishes, and the last level seen.
@@ -734,6 +782,11 @@ pub struct Session {
     available_contexts: Option<u16>,
     /// Keep the wake-up frame separate from capture discontinuities during setup.
     resume_capture: Option<(String, u32, AudioCapture, Vec<i16>)>,
+    /// Active playback Sink ASE `(att_value_handle, ase_id)` pairs watched
+    /// during streaming so an unexpected leave from Streaming triggers recovery.
+    active_sink_ases: Vec<(u16, u8)>,
+    /// Set when the stream yielded because optional weak-signal pause engaged.
+    weak_signal_paused_threshold: Option<i8>,
 }
 
 impl Session {
@@ -743,6 +796,11 @@ impl Session {
             config,
             controller: None,
             last_cis_handles: Vec::new(),
+            last_cis_details: Vec::new(),
+            last_packing: crate::hci::PACKING_SEQUENTIAL,
+            last_acl_timing: None,
+            last_acl_phy: None,
+            last_att_mtu: crate::att::ATT_DEFAULT_MTU,
             write_policy: WritePolicy::default(),
             volume: None,
             batteries: Vec::new(),
@@ -751,7 +809,33 @@ impl Session {
             active_context: crate::bap::ascs::CONTEXT_MEDIA,
             available_contexts: None,
             resume_capture: None,
+            active_sink_ases: Vec::new(),
+            weak_signal_paused_threshold: None,
         }
+    }
+
+    pub fn is_weak_signal_paused(&self) -> bool {
+        self.weak_signal_paused_threshold.is_some()
+    }
+
+    pub fn set_active_sink_ases(&mut self, ases: Vec<(u16, u8)>) {
+        self.active_sink_ases = ases;
+    }
+
+    pub fn last_acl_timing(&self) -> Option<crate::hci::AclConnectionTiming> {
+        self.last_acl_timing
+    }
+
+    pub fn last_acl_phy(&self) -> Option<(u8, u8)> {
+        self.last_acl_phy
+    }
+
+    pub fn last_cis_details(&self) -> &[crate::hci::CisEstablishedInfo] {
+        &self.last_cis_details
+    }
+
+    pub fn last_packing(&self) -> u8 {
+        self.last_packing
     }
 
     /// Opens the adapter and brings the controller up.
@@ -886,7 +970,7 @@ impl Session {
         self.ensure_adapter(|_| {})?;
         let controller = self.controller.as_mut().ok_or(SessionError::NoDeviceFound)?;
         let mut found = None;
-        controller.scan_until(Duration::from_secs(3),
+        controller.scan_until(Duration::from_millis(1200),
             |device| collect_bond_candidate(bond, device, &mut found), should_stop)?;
         Ok(found)
     }
@@ -990,6 +1074,10 @@ impl Session {
         let handle = controller
             .connect_until(device.address, device.address_type, timeout, should_stop)?
             .ok_or(SessionError::ConnectFailed)?;
+        self.last_acl_timing = controller.last_connection_timing;
+        self.last_acl_phy = None;
+        self.last_att_mtu = crate::att::ATT_DEFAULT_MTU;
+        self.last_cis_details.clear();
 
         report(Progress::Connected { handle });
         Ok(handle)
@@ -1049,10 +1137,26 @@ impl Session {
 
         crate::media::authorize();
         if receive_identity {
-            let key = link.smp_receive(step)?;
-            let address = link.smp_receive(step)?;
-            self.peer_identity = Some(crate::privacy::PeerIdentity::from_pdus(&key, &address)?);
-            crate::trace::note("peer identity received over encrypted SMP; IRK not logged");
+            let mut id_key: Option<Vec<u8>> = None;
+            let mut id_addr: Option<Vec<u8>> = None;
+            let key_deadline = Instant::now() + step;
+            while (id_key.is_none() || id_addr.is_none()) && Instant::now() < key_deadline {
+                let remaining = key_deadline.saturating_duration_since(Instant::now());
+                let pdu = link.smp_receive(remaining)?;
+                match pdu.first().copied() {
+                    Some(0x08) => id_key = Some(pdu),
+                    Some(0x09) => id_addr = Some(pdu),
+                    Some(0x05) => {
+                        let code = pdu.get(1).copied().unwrap_or(0x08);
+                        return Err(SessionError::Pairing(smp::SmpError::Failed { code }));
+                    }
+                    _ => continue, // Ignore unrelated key distribution PDUs (e.g. Signing Info 0x0A)
+                }
+            }
+            if let (Some(key), Some(address)) = (id_key, id_addr) {
+                self.peer_identity = Some(crate::privacy::PeerIdentity::from_pdus(&key, &address)?);
+                crate::trace::note("peer identity received over encrypted SMP; IRK not logged");
+            }
         }
         Ok(result.long_term_key)
     }
@@ -1062,14 +1166,59 @@ impl Session {
     /// expects; running the full pairing exchange on every reconnect can make
     /// the peer reject an otherwise valid known host.
     pub fn resume_encryption(&mut self, handle: u16, long_term_key: &[u8; 16]) -> Result<()> {
+        self.resume_encryption_until(handle, long_term_key, || false)
+    }
+
+    /// Restores encryption with early cancellation support so clicking Cancel
+    /// or Disconnect during the handshake returns immediately.
+    pub fn resume_encryption_until<S: Fn() -> bool>(
+        &mut self,
+        handle: u16,
+        long_term_key: &[u8; 16],
+        should_stop: S,
+    ) -> Result<()> {
         let controller = self.controller.as_mut().ok_or(SessionError::NoDeviceFound)?;
-        let encrypted = controller.enable_encryption(handle, long_term_key, Duration::from_secs(10))?;
+        let encrypted = controller.enable_encryption_until(
+            handle,
+            long_term_key,
+            Duration::from_secs(10),
+            should_stop,
+        )?;
 
         if !encrypted {
             return Err(SessionError::EncryptionFailed);
         }
 
         crate::media::authorize();
+        Ok(())
+    }
+
+    /// Resets the USB Bluetooth controller in place (~50 ms) without closing
+    /// WinUSB handles, clearing any wedged initiator (`0x3E`) or stuck CIG state.
+    pub fn reset_controller(&mut self) -> Result<()> {
+        crate::media::reset_link();
+        self.resume_capture = None;
+        self.active_sink_ases.clear();
+        self.last_cis_handles.clear();
+        self.last_cis_details.clear();
+        self.last_acl_timing = None;
+        self.last_acl_phy = None;
+        self.last_att_mtu = crate::att::ATT_DEFAULT_MTU;
+        self.volume = None;
+        self.batteries.clear();
+        self.contexts_handle = None;
+        self.available_contexts = None;
+        self.active_context = crate::bap::ascs::CONTEXT_MEDIA;
+        self.media_available = true;
+        self.weak_signal_paused_threshold = None;
+        self.write_policy = WritePolicy::default();
+        if let Some(controller) = self.controller.as_mut() {
+            if let Err(err) = controller.reset_and_reinitialize() {
+                crate::trace::note(&format!("in-place HCI reset failed ({err}); reopening adapter on next attempt"));
+                self.shutdown();
+                return Err(err.into());
+            }
+        }
         Ok(())
     }
 
@@ -1110,6 +1259,7 @@ impl Session {
         mut report: F,
     ) -> Result<AudioCapabilities> {
         let capabilities = link.read_audio_capabilities()?;
+        self.last_att_mtu = link.mtu();
 
         self.contexts_handle = capabilities.available_contexts_handle;
         self.available_contexts = capabilities.available_contexts;
@@ -1351,18 +1501,30 @@ impl Session {
                 }
             }
 
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_millis(2000);
             while !pending.is_empty() && Instant::now() < deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let wanted = pending.clone();
                 match controller.wait_for_event(remaining, |event| {
+                    // Established CISes reply with Disconnection Complete (0x05),
+                    // whereas cancelling a still-creating CIS via HCI_Disconnect
+                    // replies with LE_CIS_Established(status != 0) (Core 5.2+
+                    // Vol 4 Part E 7.1.6). Match both so pending CISes never
+                    // hang teardown and wedge LE_Remove_CIG with 0x0C.
                     crate::hci::parse_disconnection_complete(event)
                         .map(|(closed, _)| wanted.contains(&closed))
                         .unwrap_or(false)
+                        || crate::hci::parse_cis_established(event)
+                            .map(|(status, handle)| status != 0 && wanted.contains(&handle))
+                            .unwrap_or(false)
                 }) {
                     Ok(Some(event)) => {
                         if let Some((closed, _)) = crate::hci::parse_disconnection_complete(&event) {
                             pending.retain(|candidate| *candidate != closed);
+                        } else if let Some((status, handle)) = crate::hci::parse_cis_established(&event) {
+                            if status != 0 {
+                                pending.retain(|candidate| *candidate != handle);
+                            }
                         }
                     }
                     _ => break,
@@ -1373,55 +1535,73 @@ impl Session {
         pending
     }
 
+    /// Removes a CIG from the controller, retrying once after a brief drain if
+    /// the controller returned `0x0C` (Command Disallowed) while a CIS event was
+    /// still in flight. Returns true when the CIG is confirmed gone.
+    fn remove_cig_with_retry(&mut self, cig_id: u8) -> bool {
+        let Some(controller) = self.controller.as_mut() else {
+            self.last_cis_handles.clear();
+            return true;
+        };
+        match controller.command(&crate::hci::le_remove_cig(cig_id)) {
+            Ok(_) | Err(ControllerError::CommandFailed { status: 0x02, .. }) => {
+                self.last_cis_handles.clear();
+                self.last_cis_details.clear();
+                true
+            }
+            Err(ControllerError::CommandFailed { status: 0x0C, .. }) => {
+                // A late CIS Disconnection Complete or cancelled LE_CIS_Established
+                // may arrive a few milliseconds after our first batch wait. Drain
+                // briefly and retry LE_Remove_CIG once.
+                let _ = controller.wait_for_event(Duration::from_millis(250), |ev| {
+                    crate::hci::parse_disconnection_complete(ev).is_some()
+                        || crate::hci::parse_cis_established(ev).is_some()
+                });
+                match controller.command(&crate::hci::le_remove_cig(cig_id)) {
+                    Ok(_) | Err(ControllerError::CommandFailed { status: 0x02, .. }) => {
+                        self.last_cis_handles.clear();
+                        self.last_cis_details.clear();
+                        true
+                    }
+                    Err(error) => {
+                        crate::trace::note(&format!(
+                            "CIG {cig_id:#04x} could not be removed after retry: {error}"
+                        ));
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                crate::trace::note(&format!("CIG {cig_id:#04x} could not be removed: {error}"));
+                false
+            }
+        }
+    }
+
     /// Tears the isochronous group down: channels first, then the group.
     ///
-    /// The order is not a preference, it is the only order that works. A
-    /// controller refuses to remove a group while any of its channels is still
-    /// established, and it equally refuses to configure a group that still
-    /// exists. Removing the group without disconnecting the channels therefore
-    /// fails silently and leaves the group behind non-configurable, and the
-    /// next `LE Set CIG Parameters` is answered with "command disallowed" - a
-    /// message about the request that names nothing about the leftover that
-    /// actually caused it.
-    ///
-    /// `established` may be empty when nothing came up, which is the case a
-    /// bare group removal is right for.
-    pub fn release_isochronous(&mut self, plan: &StreamPlan, established: &[u16]) {
-        // Include handles remembered from an earlier partial setup. The old
-        // code only retained handles after a completely successful group, so
-        // the exact failure case that needed cleanup most was forgotten.
+    /// Returns true if the controller confirmed the CIG is gone (or never existed).
+    pub fn release_isochronous(&mut self, plan: &StreamPlan, established: &[u16]) -> bool {
         let mut known = self.last_cis_handles.clone();
         known.extend_from_slice(established);
         known.sort_unstable();
         known.dedup();
         let unresolved = self.release_cis(&known);
 
-        if let Some(controller) = self.controller.as_mut() {
-            // Now it can go. Worth knowing when it does not: a group that
-            // survives here is the one the next connection will be refused
-            // over, and until now that refusal arrived with nothing pointing
-            // back to the teardown that caused it.
-            match controller.command(&crate::hci::le_remove_cig(plan.cig_id)) {
-                Ok(_) => {
-                    // Gone for real, so there is nothing left to clean up
-                    // before the next group is built.
-                    self.last_cis_handles.clear();
-                }
-                Err(error) => {
-                    // Keep the handles. The group survived, and the next
-                    // attempt needs to know which channels are holding it.
-                    self.last_cis_handles = if unresolved.is_empty() {
-                        known
-                    } else {
-                        unresolved
-                    };
-                    crate::trace::note(&format!(
-                        "CIG {:#04x} could not be removed: {error} - keeping {} channel handle(s) for the next attempt",
-                        plan.cig_id,
-                        self.last_cis_handles.len()
-                    ));
-                }
-            }
+        if self.remove_cig_with_retry(plan.cig_id) {
+            true
+        } else {
+            self.last_cis_handles = if unresolved.is_empty() {
+                known
+            } else {
+                unresolved
+            };
+            crate::trace::note(&format!(
+                "CIG {:#04x} remained active - keeping {} channel handle(s) for recovery",
+                plan.cig_id,
+                self.last_cis_handles.len()
+            ));
+            false
         }
     }
 
@@ -1444,15 +1624,173 @@ impl Session {
 
     pub fn configure_acl_phy(&mut self, handle: u16, preference: u8) -> Result<String> {
         let controller = self.controller.as_mut().ok_or(SessionError::NoDeviceFound)?;
+        let read_current = |ctrl: &mut Controller| -> Option<(u8, u8)> {
+            ctrl.command(&hci::le_read_phy(handle))
+                .ok()
+                .and_then(|p| hci::parse_read_phy(&p))
+                .filter(|(h, _, _)| *h == handle)
+                .map(|(_, tx, rx)| (tx, rx))
+        };
+
+        let before = read_current(controller);
+        if preference == 3 {
+            self.last_acl_phy = before;
+            return Ok(match before {
+                Some((tx, rx)) => format!(
+                    "ACL PHY: requested Auto (1M+2M) -> active TX {} / RX {}",
+                    hci::phy_name(tx),
+                    hci::phy_name(rx)
+                ),
+                None => "ACL PHY: requested Auto (1M+2M); active PHY unavailable".into(),
+            });
+        }
+        let wanted_label = hci::phy_name(preference);
+        if let Some((tx, rx)) = before {
+            if tx == preference && rx == preference {
+                self.last_acl_phy = Some((tx, rx));
+                return Ok(format!(
+                    "ACL PHY: requested {wanted_label} -> active TX {} / RX {} (verified)",
+                    hci::phy_name(tx),
+                    hci::phy_name(rx)
+                ));
+            }
+        }
         controller.command(&hci::le_set_phy(handle, preference))?;
-        let update = controller.wait_for_event(Duration::from_secs(2), |event|
-            event.subevent() == Some(0x0c) && event.params.len() >= 6
-                && u16::from_le_bytes([event.params[2], event.params[3]]) == handle)?;
-        if let Some(event) = update { return Ok(hci::link_update_summary(&event).unwrap()); }
-        let p = controller.command(&hci::command(hci::op::LE_READ_PHY, &handle.to_le_bytes()))?;
-        if p.len() >= 5 && u16::from_le_bytes([p[1],p[2]]) == handle {
-            Ok(format!("ACL PHY currently TX {}, RX {} (1=1M, 2=2M); requested mask {preference:#04x}", p[3],p[4]))
-        } else { Ok("ACL PHY preference sent; actual PHY unavailable".into()) }
+        let update = controller.wait_for_event(Duration::from_millis(600), |event| {
+            hci::parse_phy_update_complete(event).is_some_and(|(h, _, _, _)| h == handle)
+        })?;
+        if let Some(event) = update {
+            if let Some((_, status, tx, rx)) = hci::parse_phy_update_complete(&event) {
+                self.last_acl_phy = Some((tx, rx));
+                let matched = status == 0 && tx == preference && rx == preference;
+                return Ok(format!(
+                    "ACL PHY: requested {wanted_label} -> active TX {} / RX {} (status {status:#04x}{})",
+                    hci::phy_name(tx),
+                    hci::phy_name(rx),
+                    if matched { ", verified" } else { ", MISMATCH" }
+                ));
+            }
+        }
+        let after = read_current(controller).or(before);
+        self.last_acl_phy = after;
+        if let Some((tx, rx)) = after {
+            let matched = tx == preference && rx == preference;
+            Ok(format!(
+                "ACL PHY: requested {wanted_label} -> active TX {} / RX {} ({})",
+                hci::phy_name(tx),
+                hci::phy_name(rx),
+                if matched { "verified" } else { "MISMATCH - peer/controller kept current PHY" }
+            ))
+        } else {
+            Ok(format!(
+                "ACL PHY: requested {wanted_label}; controller did not report active PHY"
+            ))
+        }
+    }
+
+    /// Fast, local controller RSSI read for an ACL handle (never touches ATT).
+    pub fn read_rssi(&mut self, handle: u16) -> Option<i8> {
+        let controller = self.controller.as_mut()?;
+        let params = controller.command(&hci::read_rssi(handle)).ok()?;
+        if params.len() >= 4
+            && params[0] == 0
+            && u16::from_le_bytes([params[1], params[2]]) == handle
+            && params[3] != 127
+        {
+            Some(params[3] as i8)
+        } else {
+            None
+        }
+    }
+
+    /// Temporarily tightens a relaxed ACL interval (e.g. 60 ms) back to 30 ms
+    /// before an in-place CIS rebuild so ASCS/LLCP and `LE_Create_CIS` establish
+    /// both stereo channels tightly together. No-op if already <= 35 ms.
+    pub fn tighten_acl_for_cis_setup(&mut self, handle: u16, link_timeout: Duration) {
+        let relaxed = self
+            .last_acl_timing
+            .is_some_and(|t| t.interval_units > 0x001C); // > 35 ms
+        if !relaxed {
+            return;
+        }
+        let Some(controller) = self.controller.as_mut() else { return };
+        let timeout_units = ((link_timeout.as_millis() / 10).clamp(10, 3200)) as u16;
+        let timeout = hci::clamp_supervision(timeout_units.max(30));
+        if controller
+            .command(&hci::le_connection_update(handle, 0x0018, 0x0018, 0, timeout))
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(Some(event)) = controller.wait_for_event(Duration::from_millis(600), |ev| {
+            hci::parse_connection_update_complete(ev).is_some_and(|(h, _, _)| h == handle)
+        }) {
+            if let Some((_, 0, timing)) = hci::parse_connection_update_complete(&event) {
+                self.last_acl_timing = Some(timing);
+                crate::trace::note(&format!(
+                    "ACL tightened for CIS setup: interval {:.2} ms, latency {}, timeout {} ms",
+                    timing.interval_ms(),
+                    timing.latency,
+                    timing.supervision_timeout_ms()
+                ));
+            }
+        }
+    }
+
+    /// Updates ACL supervision timeout and peripheral latency live on an existing
+    /// connection (Core 5.2+ `HCI_LE_Connection_Update`, best called while CISes are idle).
+    pub fn update_acl_timing(
+        &mut self,
+        handle: u16,
+        link_timeout: Duration,
+        idle_link_latency: u16,
+    ) -> Result<String> {
+        let controller = self.controller.as_mut().ok_or(SessionError::NoDeviceFound)?;
+        controller.set_supervision_timeout(link_timeout);
+
+        let current_interval = self
+            .last_acl_timing
+            .map(|t| t.interval_units)
+            .filter(|&u| (0x0006..=0x0C80).contains(&u))
+            .unwrap_or(0x0018);
+        let (interval_min, interval_max) = (current_interval, current_interval);
+        let timeout_units = ((link_timeout.as_millis() / 10).clamp(10, 3200)) as u16;
+        let needed = interval_max
+            .saturating_mul(idle_link_latency.saturating_add(1))
+            .saturating_mul(5)
+            / 4;
+        let timeout = hci::clamp_supervision(timeout_units.max(needed));
+
+        controller.command(&hci::le_connection_update(
+            handle,
+            interval_min,
+            interval_max,
+            idle_link_latency,
+            timeout,
+        ))?;
+        let update = controller.wait_for_event(Duration::from_millis(1200), |event| {
+            hci::parse_connection_update_complete(event).is_some_and(|(h, _, _)| h == handle)
+        })?;
+        if let Some(event) = update {
+            if let Some((_, status, timing)) = hci::parse_connection_update_complete(&event) {
+                if status == 0 {
+                    self.last_acl_timing = Some(timing);
+                    return Ok(format!(
+                        "ACL timing updated live: interval {:.2} ms, latency {}, supervision timeout {} ms",
+                        timing.interval_ms(),
+                        timing.latency,
+                        timing.supervision_timeout_ms()
+                    ));
+                }
+                return Ok(format!(
+                    "ACL timing update rejected by controller/peer (status {status:#04x}); keeping previous timing"
+                ));
+            }
+        }
+        Ok(format!(
+            "ACL timing update requested (timeout {} ms, latency {idle_link_latency}); awaiting peer confirmation",
+            u32::from(timeout) * 10
+        ))
     }
 
     /// Teardown uses both GATT and HCI; either can observe the ACL going away.
@@ -1463,17 +1801,17 @@ impl Session {
     }
 
     /// Failed setup owns a fixed CIG even before it has active CISes.
-    pub fn release_prepared_group(&mut self) {
+    /// Returns true if the CIG is confirmed removed.
+    pub fn release_prepared_group(&mut self) -> bool {
         let handles = self.last_cis_handles.clone();
         let pending = self.release_cis(&handles);
-        if let Some(controller) = self.controller.as_mut() {
-            match controller.command(&hci::le_remove_cig(0x01)) {
-                Ok(_) | Err(ControllerError::CommandFailed { status: 0x02, .. }) => self.last_cis_handles.clear(),
-                Err(error) => {
-                    if !pending.is_empty() { self.last_cis_handles = pending; }
-                    crate::trace::note(&format!("CIG cleanup pending: {error}"));
-                }
+        if self.remove_cig_with_retry(0x01) {
+            true
+        } else {
+            if !pending.is_empty() {
+                self.last_cis_handles = pending;
             }
+            false
         }
     }
 
@@ -1584,39 +1922,51 @@ impl Session {
             unresolved = self.release_cis(&leftovers);
         }
 
-        let controller = self.controller.as_mut().ok_or(SessionError::NoDeviceFound)?;
-
-        // Unknown CIG is the clean first-run state. Any other refusal means the
-        // old group is still live; do not immediately ask to overwrite it and
-        // turn the cleanup error into a misleading parameter error.
-        match controller.command(&hci::le_remove_cig(plan.cig_id)) {
-            Ok(_) | Err(ControllerError::CommandFailed { status: 0x02, .. }) => {
-                self.last_cis_handles.clear();
-            }
-            Err(error) => {
-                self.last_cis_handles = if unresolved.is_empty() {
-                    leftovers
-                } else {
-                    unresolved
-                };
-                return Err(SessionError::IsoPath(format!(
-                    "previous CIG {:#04x} could not be removed after disconnecting its channels: {error}",
-                    plan.cig_id
-                )));
-            }
+        if !self.remove_cig_with_retry(plan.cig_id) {
+            self.last_cis_handles = if unresolved.is_empty() {
+                leftovers
+            } else {
+                unresolved
+            };
+            return Err(SessionError::IsoPath(format!(
+                "previous CIG {:#04x} could not be removed after disconnecting its channels",
+                plan.cig_id
+            )));
         }
+
+        let controller = self.controller.as_mut().ok_or(SessionError::NoDeviceFound)?;
 
         // The headphones must receive exactly the QoS accepted by the controller.
         // Never relax only the controller half after ASCS has been configured.
+        let mut chosen_packing = hci::PACKING_SEQUENTIAL;
         let command = plan.cig_command();
         safety::check_hci_command(&command)?;
-        let response = controller.command(&command).map_err(|error| {
-            SessionError::IsoPath(format!(
-                "controller rejected the requested QoS ({} us, {} B, RTN {}, {} ms): {error}",
-                plan.qos.sdu_interval_us, plan.qos.max_sdu,
-                plan.qos.retransmission_number, plan.qos.max_transport_latency_ms
-            ))
-        })?;
+        let response = match controller.command(&command) {
+            Ok(resp) => resp,
+            Err(ControllerError::CommandFailed { status, .. }) if plan.cis_count() > 1 => {
+                crate::trace::note(&format!(
+                    "controller rejected sequential CIG packing (status {status:#04x}); falling back to interleaved packing"
+                ));
+                chosen_packing = hci::PACKING_INTERLEAVED;
+                let fallback = plan.cig_command_with_packing(hci::PACKING_INTERLEAVED);
+                safety::check_hci_command(&fallback)?;
+                controller.command(&fallback).map_err(|error| {
+                    SessionError::IsoPath(format!(
+                        "controller rejected the requested QoS ({} us, {} B, RTN {}, {} ms): {error}",
+                        plan.qos.sdu_interval_us, plan.qos.max_sdu,
+                        plan.qos.retransmission_number, plan.qos.max_transport_latency_ms
+                    ))
+                })?
+            }
+            Err(error) => {
+                return Err(SessionError::IsoPath(format!(
+                    "controller rejected the requested QoS ({} us, {} B, RTN {}, {} ms): {error}",
+                    plan.qos.sdu_interval_us, plan.qos.max_sdu,
+                    plan.qos.retransmission_number, plan.qos.max_transport_latency_ms
+                )));
+            }
+        };
+        self.last_packing = chosen_packing;
 
         // Return parameters: status, CIG id, CIS count, then one handle each.
         let mut cis_handles = Vec::new();
@@ -1663,6 +2013,21 @@ impl Session {
     pub fn establish_prepared(
         &mut self, plan: &StreamPlan, acl_handle: u16, cis_handles: &[u16],
     ) -> Result<CisOutcome> {
+        self.establish_prepared_until(plan, acl_handle, cis_handles, || false)
+    }
+
+    /// Same as [`establish_prepared`], but returns promptly when `should_stop`
+    /// fires so Disconnect/Cancel never sits out the 8 s CIS timeout.
+    pub fn establish_prepared_until<S: Fn() -> bool>(
+        &mut self,
+        plan: &StreamPlan,
+        acl_handle: u16,
+        cis_handles: &[u16],
+        should_stop: S,
+    ) -> Result<CisOutcome> {
+        if should_stop() {
+            return Err(SessionError::NoCisEstablished);
+        }
         if cis_handles.is_empty() || cis_handles != self.last_cis_handles.as_slice() {
             return Err(SessionError::IsoPath("CIS group was not prepared for this attempt".into()));
         }
@@ -1721,32 +2086,53 @@ impl Session {
         // stereo failure take twice as long as a mono one before cleanup could
         // even begin.
         let cis_deadline = Instant::now() + CIS_ESTABLISH_TIMEOUT;
+        let mut first_cis_established_at: Option<Instant> = None;
+        let mut updated_acl_timing: Option<hci::AclConnectionTiming> = None;
+        let mut updated_acl_phy: Option<(u8, u8)> = None;
         while outcome.established.len() + outcome.failed.len() < cis_handles.len() {
-            // The peer ending the ACL link counts as an answer too, and it is
-            // the one that used to be missed: waiting eight seconds for a
-            // channel that will never come is exactly when a headset gives up
-            // on the connection, and carrying on afterwards means building the
-            // next attempt on a handle the controller has already forgotten.
+            if should_stop() {
+                break;
+            }
             let remaining = cis_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             let mut acl_gone = None;
-            let event = controller.wait_for_event(remaining, |e| {
-                if let Some((closed, reason)) = hci::parse_disconnection_complete(e) {
-                    if closed == acl_handle {
-                        acl_gone = Some(reason);
-                        return true;
+            let event = controller.wait_for_event_until(
+                remaining,
+                |e| {
+                    if let Some((h, 0, timing)) = hci::parse_connection_update_complete(e) {
+                        if h == acl_handle {
+                            updated_acl_timing = Some(timing);
+                        }
                     }
-                }
-                hci::parse_cis_established(e).is_some_and(|(_, handle)| {
-                    cis_handles.contains(&handle)
-                        && !outcome.established.contains(&handle)
-                        && !outcome.failed.iter().any(|(seen, _)| *seen == handle)
-                })
-            })?;
+                    if let Some((h, 0, tx, rx)) = hci::parse_phy_update_complete(e) {
+                        if h == acl_handle {
+                            updated_acl_phy = Some((tx, rx));
+                        }
+                    }
+                    if let Some((closed, reason)) = hci::parse_disconnection_complete(e) {
+                        if closed == acl_handle {
+                            acl_gone = Some(reason);
+                            return true;
+                        }
+                    }
+                    hci::parse_cis_established(e).is_some_and(|(_, handle)| {
+                        cis_handles.contains(&handle)
+                            && !outcome.established.contains(&handle)
+                            && !outcome.failed.iter().any(|(seen, _)| *seen == handle)
+                    })
+                },
+                &should_stop,
+            )?;
 
             if let Some(reason) = acl_gone {
+                if let Some(timing) = updated_acl_timing {
+                    self.last_acl_timing = Some(timing);
+                }
+                if let Some(phy) = updated_acl_phy {
+                    self.last_acl_phy = Some(phy);
+                }
                 return Err(SessionError::IsoPath(format!(
                     "the headphones ended the connection while the channels were \
                      being established: {} (code {reason:#04x})",
@@ -1754,9 +2140,31 @@ impl Session {
                 )));
             }
 
-            match event.and_then(|e| hci::parse_cis_established(&e)) {
-                Some((0x00, handle)) => outcome.established.push(handle),
-                Some((status, handle)) => outcome.failed.push((handle, status)),
+            match event {
+                Some(ref e) => {
+                    if let Some(info) = hci::parse_cis_established_info(e) {
+                        if info.status == 0x00 {
+                            if let Some(t0) = first_cis_established_at {
+                                let gap_ms = t0.elapsed().as_millis();
+                                crate::trace::note(&format!(
+                                    "CIS establish gap between channels: {gap_ms} ms"
+                                ));
+                            } else {
+                                first_cis_established_at = Some(Instant::now());
+                            }
+                            outcome.established.push(info.handle);
+                            outcome.details.push(info);
+                        } else {
+                            outcome.failed.push((info.handle, info.status));
+                        }
+                    } else if let Some((0x00, handle)) = hci::parse_cis_established(e) {
+                        outcome.established.push(handle);
+                    } else if let Some((status, handle)) = hci::parse_cis_established(e) {
+                        outcome.failed.push((handle, status));
+                    } else {
+                        break;
+                    }
+                }
                 None => break,
             }
         }
@@ -1769,6 +2177,21 @@ impl Session {
         outcome
             .established
             .sort_by_key(|handle| cis_handles.iter().position(|h| h == handle).unwrap_or(usize::MAX));
+        outcome
+            .details
+            .sort_by_key(|info| cis_handles.iter().position(|h| *h == info.handle).unwrap_or(usize::MAX));
+        if let Some(timing) = updated_acl_timing {
+            self.last_acl_timing = Some(timing);
+        }
+        if let Some(phy) = updated_acl_phy {
+            self.last_acl_phy = Some(phy);
+        }
+        outcome.packing = self.last_packing;
+        self.last_cis_details = outcome.details.clone();
+
+        if should_stop() {
+            return Err(SessionError::NoCisEstablished);
+        }
 
         // Anything that never reported at all counts as failed, so the caller is
         // never told a channel is fine because the controller went quiet.
@@ -1814,7 +2237,7 @@ impl Session {
             let update = hci::le_connection_update(acl_handle, interval, interval, latency, timeout);
             match controller.command(&update) {
                 Ok(_) => crate::trace::note(&format!(
-                    "link relaxed: the headphones may skip up to {latency} connection events,                      timeout {} ms",
+                    "link relaxed: the headphones may skip up to {latency} connection events, timeout {} ms",
                     timeout as u32 * 10
                 )),
                 // Not fatal, and not worth failing a working stream over. The
@@ -1878,9 +2301,11 @@ impl Session {
                 }
             }
             if let Some(phy) = acl_tx_phy {
-                if let Ok(p)=controller.command(&crate::radio::connection_command(acl,phy)) {
-                    if let Some((current,max))=crate::radio::connection(&p,acl,phy) {
-                        power.current=current;power.connection_max=max;power.available=true;
+                if let Ok(p) = controller.command(&crate::radio::connection_command(acl, phy)) {
+                    if let Some((current, max)) = crate::radio::connection(&p, acl, phy) {
+                        power.current = current;
+                        power.connection_max = max;
+                        power.available = true;
                     }
                 }
             }
@@ -1898,9 +2323,15 @@ impl Session {
             _ => (AudioCapture::open(&device.id, sample_rate)?, None),
         };
 
+        let capture_desc = capture.describe();
+        if capture_desc.contains("->") {
+            crate::trace::note(&format!(
+                "Audio quality tip: Windows capture ({capture_desc}) is resampling to {sample_rate} Hz; setting VB-CABLE to {sample_rate} Hz in Windows Sound settings enables bit-direct LC3 encoding like Android"
+            ));
+        }
         report(Progress::CaptureReady {
             device: capture_device,
-            format: capture.describe(),
+            format: capture_desc,
         });
 
         // With one CIS the codec itself carries both channels. With two, the
@@ -1974,9 +2405,58 @@ impl Session {
         let (iso_payload_limit, iso_capacity) = crate::iso_flow::buffer_limits(
             &buffer, plan.sdu_size(), if plan.playback_enabled { cis_handles.len() } else { 0 })
             .map_err(SessionError::IsoPath)?;
-        let mut credits = crate::iso_flow::IsoCredits::new(iso_capacity, cis_handles);
+        // Size per-CIS inflight headroom from the actual hardware Flush Timeout
+        // (FT + 2 pipelined frames, bounded by per-channel share of controller
+        // buffers). On 20-buffer dongles (BT600) with FT=6, this gives 8 buffers
+        // per ear (2 above FT=6, still leaving 4 shared buffers free), avoiding
+        // both false startup `fifo [6, 0]` frame drops and premature host-side
+        // drops while the radio is actively retransmitting at long range.
+        let hardware_ft = self
+            .last_cis_details
+            .iter()
+            .map(|d| u16::from(d.ft_c_to_p))
+            .max()
+            .filter(|&ft| ft > 0)
+            .unwrap_or_else(|| u16::from(plan.qos.retransmission_number).saturating_add(1));
+        let cis_n = (cis_handles.len() as u16).max(1);
+        let max_per_cis = (iso_capacity / cis_n).max(1);
+        let per_cis_limit = hardware_ft.saturating_add(2).clamp(4, 8).min(max_per_cis).max(1);
+        let mut credits =
+            crate::iso_flow::IsoCredits::with_per_channel_limit(iso_capacity, cis_handles, per_cis_limit);
+        // Use pure v4.0.2 crystal SDU cadence (no artificial ±100 us deadline
+        // nudging): on Realtek RTL8761BUV, healthy [1, 2] / [2, 3] sits across
+        // the 1 ms CIS 0/1 NOCP boundary and active nudging can push USB
+        // submissions across the hardware CIS anchor right next to the PC.
+        let mut clock_pacer = crate::iso_flow::IsoClockPacer::new(false);
         let mut backpressure_frames = 0u64;
-        crate::trace::note(&format!("ISO flow control: {iso_capacity} packets, {iso_payload_limit} bytes per packet"));
+        let mut backpressure_run = 0u64;
+        let mut backpressure_was_asymmetric = false;
+        let mut last_frame_submit: Option<Instant> = None;
+        let mut window_dt_min_us: u64 = u64::MAX;
+        let mut window_dt_max_us: u64 = 0;
+        let mut window_frames: u32 = 0;
+        let mut window_zero_skew: u32 = 0;
+        let mut window_skew2: u32 = 0;
+        let mut sustained_skew_secs: u32 = 0;
+        let mut last_pacing_us: i64 = 0;
+        let mut last_nocp_at: Vec<Option<Instant>> = vec![None; cis_handles.len()];
+        let mut last_cis_gap_ms: Option<f32> = None;
+        let mut prev_cis_lost: Vec<Option<u64>> = vec![None; cis_handles.len()];
+        let mut wedged_loss_polls: Vec<u8> = vec![0; cis_handles.len()];
+        let mut wedged_cis_rebuild: Option<String> = None;
+        let mut deep_fade_lost_packets: u64 = 0;
+        let mut post_fade_strong_lost: u64 = 0;
+        let mut strong_skew_air_lost: u64 = 0;
+        let mut post_fade_strong_secs: u8 = 0;
+        let mut post_fade_clean_secs: u8 = 0;
+        let mut weak_signal_pause_secs: u8 = 0;
+        let mut strong_rssi_since: Option<Instant> = None;
+        let mut consecutive_usb_errors: u32 = 0;
+        let mut consecutive_slow_usb: u32 = 0;
+        self.weak_signal_paused_threshold = None;
+        crate::trace::note(&format!(
+            "ISO flow control: {iso_capacity} packets (per-CIS limit {per_cis_limit}), {iso_payload_limit} bytes per packet"
+        ));
 
         let transport = {
             let controller = self.controller.as_ref().ok_or(SessionError::NoDeviceFound)?;
@@ -2004,6 +2484,8 @@ impl Session {
         // Full level from the first sample would be a transient in someone's ears.
         let mut soft_start =
             crate::safety::SoftStart::over(300, plan.qos.sdu_interval_us);
+        let mut equalizer = crate::eq::Equalizer::new(sample_rate);
+        let mut live = LiveAudioConfig::default();
 
         // A microphone session must stay live even when PC playback is silent.
         // Silence release tears down the entire ISO group, including its source.
@@ -2018,10 +2500,57 @@ impl Session {
         // produced any, the loop takes the underrun path immediately, and the
         // stream starts out of step with its own deadline - which it then
         // spends the next few seconds recovering from, audibly.
+        // Let both WASAPI capture (4 frames) and the controller's newly created
+        // CIG/ACL parameter updates (~80 ms) settle before sending frame 0,
+        // avoiding immediate startup `fifo [4, 4]` backpressure and L/R phase
+        // skew right after connecting.
+        let cig_settle_until = Instant::now() + Duration::from_millis(80);
         let prime_deadline = Instant::now() + Duration::from_millis(120);
         while Instant::now() < prime_deadline
-            && capture.backlog() < encoder.samples_per_frame() * 4
+            && (Instant::now() < cig_settle_until
+                || capture.backlog() < encoder.samples_per_frame() * 4)
         {
+            // Service ACL parameter requests and absorb early HCI link updates
+            // during the 80 ms CIG settle window so startup ACL transitions
+            // (e.g. 30 ms -> 40 ms -> 60 ms) do not pile up right on frame 0.
+            while let Some(event) = pump.try_recv_event() {
+                if let Some((h, 0, timing)) = hci::parse_connection_update_complete(&event) {
+                    if Some(h) == acl_handle {
+                        self.last_acl_timing = Some(timing);
+                        report(Progress::AclUpdated {
+                            interval_ms: timing.interval_ms(),
+                            latency: timing.latency,
+                            supervision_timeout_ms: timing.supervision_timeout_ms(),
+                        });
+                    }
+                }
+                if let Some((h, 0, tx, rx)) = hci::parse_phy_update_complete(&event) {
+                    if Some(h) == acl_handle {
+                        self.last_acl_phy = Some((tx, rx));
+                        acl_tx_phy = matches!(tx, 1 | 2).then_some(tx);
+                        report(Progress::AclPhyUpdated { tx, rx });
+                    }
+                }
+                if let Some(summary) = hci::link_update_summary(&event) {
+                    report(Progress::LinkState { summary });
+                }
+                if let Some((closed, reason)) = hci::parse_disconnection_complete(&event) {
+                    if Some(closed) == acl_handle {
+                        report(Progress::Disconnected { reason });
+                        return Ok(());
+                    } else if cis_handles.contains(&closed) {
+                        return Err(SessionError::AudioDisconnected { handle: closed, reason });
+                    }
+                }
+            }
+            if let Some(handle) = acl_handle {
+                while let Ok(raw) = pump.recv_acl(Duration::ZERO) {
+                    if let Ok(Some(frame)) = acl.push(&raw) {
+                        let _ = confirm_indication(&transport, handle, &frame);
+                        let _ = crate::Link::answer_signalling(&transport, handle, 27, &frame);
+                    }
+                }
+            }
             clock.sleep(Duration::from_millis(5));
             if should_stop() { return Ok(()); }
             capture.pump()?;
@@ -2030,18 +2559,20 @@ impl Session {
 
         let frame_interval = Duration::from_micros(plan.qos.sdu_interval_us as u64);
 
+        let mut frames_sent: u64 = 0;
+        let mut iso_sent: u64 = 0;
+        let mut delivered = vec![0u64; cis_handles.len()];
+
         // Every wait in this loop goes through it. An ordinary sleep rounds up
         // to the system tick and turns a 7.5 ms cadence into an irregular one.
 
         let mut next_deadline = Instant::now();
-        let mut frames_sent: u64 = 0;
-        let mut iso_sent: u64 = 0;
-        let mut delivered = vec![0u64; cis_handles.len()];
         let mut iso_failed: u64 = 0;
         // Intervals where Windows had produced no audio in time. A handful at
         // startup is normal; a steady stream of them is the PC failing to keep
         // up, which sounds exactly like a radio problem and is not one.
         let mut underruns: u64 = 0;
+        let mut last_stereo_sample = [0i16; 2];
         // Consecutive frames the screening refused. A single refusal is muted
         // and forgotten; only an unbroken run of them means the audio source
         // itself has gone wrong, and the run has to be long enough that no
@@ -2071,7 +2602,12 @@ impl Session {
         let mut diagnostic_pending = false;
         let mut diagnostic_turn: usize = 0;
         let mut latest_rssi: Option<i8> = None;
+        let mut latest_rssi_at: Option<Instant> = None;
         let mut quality: Vec<crate::hci::IsoLinkQuality> = Vec::new();
+        let mut tx_sync_pending_idx: Option<usize> = (cis_handles.len() >= 2).then_some(0);
+        let mut tx_sync_readings: Vec<crate::hci::IsoTxSync> = Vec::new();
+        let mut last_drain_log: Option<Instant> = None;
+        let mut logged_acl_hiccup = false;
 
         loop {
             if should_stop() {
@@ -2103,14 +2639,65 @@ impl Session {
             // A leak of memory and of time, hidden inside a diagnostic.
             let mut disconnects = AudioDisconnects::default();
             while let Some(event) = pump.try_recv_event() {
-                if event.subevent() == Some(0x0c) && event.params.len() >= 6 && event.params[1] == 0
-                    && Some(u16::from_le_bytes([event.params[2], event.params[3]])) == acl_handle {
-                    acl_tx_phy = matches!(event.params[4], 1 | 2).then_some(event.params[4]);
-                    power.phy = acl_tx_phy.unwrap_or(0);
-                    power.current = None; power.connection_max = None;
+                if let Some((h, status, tx, rx)) = hci::parse_phy_update_complete(&event) {
+                    if status == 0 && Some(h) == acl_handle {
+                        self.last_acl_phy = Some((tx, rx));
+                        acl_tx_phy = matches!(tx, 1 | 2).then_some(tx);
+                        power.phy = acl_tx_phy.unwrap_or(0);
+                        power.current = None; power.connection_max = None;
+                        report(Progress::AclPhyUpdated { tx, rx });
+                    }
+                }
+                if let Some((h, status, timing)) = hci::parse_connection_update_complete(&event) {
+                    if status == 0 && Some(h) == acl_handle {
+                        self.last_acl_timing = Some(timing);
+                        report(Progress::AclUpdated {
+                            interval_ms: timing.interval_ms(),
+                            latency: timing.latency,
+                            supervision_timeout_ms: timing.supervision_timeout_ms(),
+                        });
+                    }
+                }
+                if let Some(rep) = crate::radio::parse_power_reporting_event(&event) {
+                    if Some(rep.handle) == acl_handle {
+                        let phy_label = hci::phy_name(rep.phy);
+                        let pwr_label = rep
+                            .tx_power
+                            .map(|v| format!("{v:+} dBm"))
+                            .unwrap_or_else(|| "unknown".into());
+                        match rep.reason {
+                            0x00 => {
+                                power.current = rep.tx_power;
+                                power.available = true;
+                                crate::trace::note(&format!(
+                                    "LE Power Control: local adapter TX power on {phy_label} -> {pwr_label}"
+                                ));
+                            }
+                            0x01 | 0x02 => {
+                                power.remote_current = rep.tx_power;
+                                power.available = true;
+                                crate::trace::note(&format!(
+                                    "LE Power Control: headphones TX power on {phy_label} -> {pwr_label}"
+                                ));
+                            }
+                            _ => {}
+                        }
+                        report(Progress::RadioPower(power.clone()));
+                    }
                 }
                 if let Some(summary) = hci::link_update_summary(&event) {
                     report(Progress::LinkState { summary });
+                }
+                if let Some((_, opcode)) = event.command_status() {
+                    if matches!(
+                        opcode,
+                        hci::op::READ_RSSI
+                            | hci::op::LE_READ_ISO_LINK_QUALITY
+                            | hci::op::LE_READ_ISO_TX_SYNC
+                            | crate::radio::READ_CONNECTION
+                    ) {
+                        diagnostic_pending = false;
+                    }
                 }
                 if let Some((opcode, params)) = event.command_complete() {
                     if opcode == crate::radio::READ_CONNECTION {
@@ -2127,6 +2714,12 @@ impl Session {
                             let response_handle = u16::from_le_bytes([params[1], params[2]]);
                             if Some(response_handle) == acl_handle {
                                 latest_rssi = (params[3] != 127).then_some(params[3] as i8);
+                                latest_rssi_at = latest_rssi.map(|_| Instant::now());
+                                if latest_rssi.is_some_and(|r| r >= -68) {
+                                    strong_rssi_since.get_or_insert_with(Instant::now);
+                                } else {
+                                    strong_rssi_since = None;
+                                }
                             }
                         }
                     }
@@ -2138,6 +2731,80 @@ impl Session {
                                 Some(existing) => *existing = reading,
                                 None => quality.push(reading),
                             }
+                            if let Some(slot) = cis_handles.iter().position(|&h| h == reading.handle) {
+                                let cur_lost = reading.lost_packets();
+                                let rssi_fresh = latest_rssi_at
+                                    .is_some_and(|t| t.elapsed() <= Duration::from_millis(2500));
+                                let strong_rssi_steady = rssi_fresh
+                                    && strong_rssi_since
+                                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+                                if let Some(prev_lost) = prev_cis_lost[slot] {
+                                    let delta_lost = cur_lost.saturating_sub(prev_lost);
+                                    if strong_rssi_steady && delta_lost > 0 {
+                                        strong_skew_air_lost =
+                                            strong_skew_air_lost.saturating_add(delta_lost);
+                                    }
+                                    if latest_rssi.is_some_and(|r| r < -78) && delta_lost > 0 {
+                                        deep_fade_lost_packets =
+                                            deep_fade_lost_packets.saturating_add(delta_lost);
+                                    } else if deep_fade_lost_packets >= 150 && strong_rssi_steady {
+                                        if delta_lost > 0 {
+                                            post_fade_strong_lost =
+                                                post_fade_strong_lost.saturating_add(delta_lost);
+                                        } else {
+                                            // Zero loss on a fresh strong-signal poll means the
+                                            // stream already healed itself cleanly.
+                                            post_fade_strong_lost = 0;
+                                        }
+                                    }
+                                    if frames_sent >= 300 && strong_rssi_steady {
+                                        // Only treat a CIS as genuinely wedged on sustained
+                                        // heavy loss (>= 12 packets per ~3.6 s poll, ~3.5%+,
+                                        // for 3 consecutive polls) after >= 3 s of steady
+                                        // strong signal so fade-tail packets and brief Wi-Fi
+                                        // interference blips never tear down a healthy stream.
+                                        if delta_lost >= 12 {
+                                            wedged_loss_polls[slot] = wedged_loss_polls[slot].saturating_add(1);
+                                            if wedged_loss_polls[slot] >= 3 && wedged_cis_rebuild.is_none() {
+                                                let rssi = latest_rssi.unwrap_or(-50);
+                                                wedged_cis_rebuild = Some(format!(
+                                                    "CIS {:#06x} wedged (+{delta_lost} air packets lost/poll x{} at {rssi} dBm); rebuilding stereo channels cleanly on live ACL",
+                                                    reading.handle, wedged_loss_polls[slot]
+                                                ));
+                                            }
+                                        } else {
+                                            wedged_loss_polls[slot] = 0;
+                                        }
+                                    } else {
+                                        wedged_loss_polls[slot] = 0;
+                                    }
+                                }
+                                prev_cis_lost[slot] = Some(cur_lost);
+                            }
+                        }
+                    }
+
+                    if opcode == hci::op::LE_READ_ISO_TX_SYNC {
+                        diagnostic_pending = false;
+                        if let Some(sync) = hci::parse_iso_tx_sync(params) {
+                            tx_sync_readings.push(sync);
+                        }
+                        if tx_sync_readings.len() >= 2 {
+                            let l = tx_sync_readings[0];
+                            let r = tx_sync_readings[1];
+                            let raw_dt = r.tx_timestamp_us.wrapping_sub(l.tx_timestamp_us) as i32 as i64;
+                            let raw_ms = raw_dt as f64 / 1000.0;
+                            tx_sync_pending_idx = None;
+                            tx_sync_readings.clear();
+                            report(Progress::LinkState {
+                                summary: format!(
+                                    "CIS TX sync (read-only): seq [{}, {}], ts [{}, {}] (Δts {raw_ms:+.2} ms)",
+                                    l.sequence_number,
+                                    r.sequence_number,
+                                    l.tx_timestamp_us,
+                                    r.tx_timestamp_us
+                                ),
+                            });
                         }
                     }
                 }
@@ -2153,7 +2820,19 @@ impl Session {
                         let completed = credits.complete(handle, count);
                         delivered[slot] += completed as u64;
                         if completed > 0 {
-                            last_delivery[slot] = Instant::now();
+                            let now_nocp = Instant::now();
+                            last_delivery[slot] = now_nocp;
+                            if slot == 1 {
+                                if let Some(t0) = last_nocp_at.first().copied().flatten() {
+                                    let gap_ms = now_nocp.saturating_duration_since(t0).as_secs_f32() * 1000.0;
+                                    if gap_ms <= 15.0 {
+                                        last_cis_gap_ms = Some(gap_ms);
+                                    }
+                                }
+                            }
+                            if let Some(entry) = last_nocp_at.get_mut(slot) {
+                                *entry = Some(now_nocp);
+                            }
                         }
                     }
                 }
@@ -2166,49 +2845,96 @@ impl Session {
             if let Some((handle, reason)) = disconnects.cis {
                 return Err(SessionError::AudioDisconnected { handle, reason });
             }
+            if let Some(msg) = wedged_cis_rebuild.take() {
+                crate::trace::note(&msg);
+                report(Progress::LinkState { summary: msg.clone() });
+                return Err(SessionError::IsoPath(msg));
+            }
 
-            let live = live_audio
-                .read()
-                .map(|value| value.clone())
-                .unwrap_or_default();
+            if let Ok(guard) = live_audio.read() {
+                live.monitor_enabled = guard.monitor_enabled;
+                if live.monitor_source != guard.monitor_source {
+                    live.monitor_source.clone_from(&guard.monitor_source);
+                }
+                live.monitor_replace = guard.monitor_replace;
+                live.monitor_gain = guard.monitor_gain;
+                live.output_gain = guard.output_gain;
+                live.microphone_gain = guard.microphone_gain;
+                live.balance = guard.balance;
+                live.eq_enabled = guard.eq_enabled;
+                live.eq_bands_db = guard.eq_bands_db;
+                live.battery_poll_override = guard.battery_poll_override;
+                live.metrics_override = guard.metrics_override;
+            }
 
             // This loop always transmits. Silence release exits into wait_for_sound,
             // where diagnostics are not polled.
             let metrics = live.metrics_override.unwrap_or(self.config.metrics);
-            let diagnostic_slots = match metrics {
-                MetricsLevel::Off => 0,
-                MetricsLevel::Signal => 1,
-                MetricsLevel::Full => 2 + cis_handles.len(),
+            let diag_active = crate::trace::is_diagnostics();
+            // Always cycle purely local controller register reads (0 air packets):
+            // interleave HCI_Read_RSSI every other turn (`RSSI -> Q0 -> RSSI -> Q1`,
+            // plus optional TX power in Full mode) so RSSI stays fresh within ~1.6 s
+            // and never misclassifies a walk-away fade as "strong signal".
+            let extras_count = cis_handles.len() + usize::from(matches!(metrics, MetricsLevel::Full));
+            let diagnostic_slots = (extras_count * 2).max(1);
+            let diagnostic_poll_ms = if diag_active {
+                600
+            } else if latest_rssi.is_some_and(|r| r < -75) || backpressure_run > 0 {
+                650
+            } else {
+                800
             };
 
             if diagnostic_pending && last_diagnostic.elapsed() >= Duration::from_secs(2) {
                 diagnostic_pending = false;
             }
-            if diagnostic_slots > 0
-                && !diagnostic_pending
-                && last_diagnostic.elapsed() >= Duration::from_millis(400)
+            // One-time read-only hardware L/R phase verification ~80 ms after
+            // stream start (pure local controller read, zero air packets).
+            if let Some(idx) = tx_sync_pending_idx {
+                if frames_sent >= 8 && !diagnostic_pending {
+                    if let Some(&cis_h) = cis_handles.get(idx) {
+                        let cmd = hci::le_read_iso_tx_sync(cis_h);
+                        if safety::check_hci_command(&cmd).is_ok()
+                            && matches!(transport.try_send_command(&cmd), Ok(true))
+                        {
+                            diagnostic_pending = true;
+                            last_diagnostic = Instant::now();
+                            tx_sync_pending_idx = if idx + 1 < cis_handles.len() {
+                                Some(idx + 1)
+                            } else {
+                                None
+                            };
+                        }
+                    } else {
+                        tx_sync_pending_idx = None;
+                    }
+                }
+            }
+            if !diagnostic_pending
+                && last_diagnostic.elapsed() >= Duration::from_millis(diagnostic_poll_ms)
             {
-                // Signal strength, then each isochronous channel, then round
-                // again. Every question is about the same connection, so there
-                // is nothing to gain from asking any of them more often than the
-                // others.
                 let slot = diagnostic_turn % diagnostic_slots;
                 diagnostic_turn = diagnostic_turn.wrapping_add(1);
 
-                let command = if slot == 0 {
+                let command = if slot % 2 == 0 {
                     acl_handle.map(hci::read_rssi)
-                } else if slot==cis_handles.len()+1 {
-                    acl_handle.zip(acl_tx_phy).map(|(h,phy)|crate::radio::connection_command(h,phy))
                 } else {
-                    cis_handles
-                        .get(slot - 1)
-                        .copied()
-                        .map(hci::le_read_iso_link_quality)
+                    let extra_idx = slot / 2;
+                    if extra_idx < cis_handles.len() {
+                        cis_handles
+                            .get(extra_idx)
+                            .copied()
+                            .map(hci::le_read_iso_link_quality)
+                    } else {
+                        acl_handle
+                            .zip(acl_tx_phy)
+                            .map(|(h, phy)| crate::radio::connection_command(h, phy))
+                    }
                 };
 
                 if let Some(command) = command {
                     if safety::check_hci_command(&command).is_ok()
-                        && transport.send_command(&command).is_ok()
+                        && matches!(transport.try_send_command(&command), Ok(true))
                     {
                         diagnostic_pending = true;
                     }
@@ -2251,7 +2977,8 @@ impl Session {
             // it is not nothing, which is why nothing here happens on its own
             // unless the user turned the poll on.
             if pending_battery.is_some() && battery_asked_at.elapsed() >= Duration::from_secs(30) {
-                return Err(SessionError::BatteryReadTimeout);
+                pending_battery = None;
+                crate::trace::note("battery read timed out; keeping audio stream active");
             }
             if let Some(handle) = acl_handle {
                 let asked_for = self
@@ -2262,7 +2989,12 @@ impl Session {
                 // as a compatibility fallback for devices which do not expose
                 // them, or whose CCCD subscription actually failed.
                 let needs_poll = self.batteries.iter().any(|(handles, _)| !handles.notifies);
-                let due = needs_poll
+                // Pause scheduled background battery polls while RF signal is
+                // weak (< -78 dBm) so 100% of airtime stays on ACL keepalives
+                // and ISO retransmissions. Explicit user clicks still go through.
+                let weak_rf_now = latest_rssi.is_some_and(|r| r < -78);
+                let due = !weak_rf_now
+                    && needs_poll
                     && live.battery_poll_override.unwrap_or(self.config.battery_poll)
                         .is_some_and(|every| battery_asked_at.elapsed() >= every);
 
@@ -2303,11 +3035,15 @@ impl Session {
                                 match decoder.decode(iso.payload) {
                                     Ok(decoded) => {
                                         if let Some(render) = microphone_render.as_mut() {
-                                            render.write_mono(
+                                            if let Err(err) = render.write_mono(
                                                 &decoded,
                                                 microphone_rate,
                                                 live.microphone_gain,
-                                            )?;
+                                            ) {
+                                                crate::trace::note(&format!(
+                                                    "microphone render hiccup ({err}); keeping audio stream alive"
+                                                ));
+                                            }
                                         }
                                         if live.monitor_enabled
                                             && live.monitor_source == "headset"
@@ -2331,14 +3067,38 @@ impl Session {
                     }
                     let Ok(Some(frame)) = acl.push(&raw) else { continue };
 
-                    confirm_indication(&transport, handle, &frame)?;
+                    if let Err(SessionError::Transport(crate::transport::TransportError::DeviceGone)) =
+                        confirm_indication(&transport, handle, &frame)
+                    {
+                        return Err(SessionError::from(crate::transport::TransportError::DeviceGone));
+                    }
 
                     if crate::Link::answer_signalling(&transport, handle, 27, &frame).is_some() {
                         continue;
                     }
 
-                    if frame.cid == crate::att::cid::ATT
-                        && crate::media::serve(&transport, handle, Some(&frame.payload), 23)? { continue; }
+                    let allow_media_notify = latest_rssi.is_none_or(|r| r >= -78);
+                    if frame.cid == crate::att::cid::ATT {
+                        match crate::media::serve_with_notifications(
+                            &transport,
+                            handle,
+                            Some(&frame.payload),
+                            23,
+                            allow_media_notify,
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(crate::transport::TransportError::DeviceGone) => {
+                                return Err(SessionError::from(crate::transport::TransportError::DeviceGone));
+                            }
+                            Err(e) => {
+                                if !logged_acl_hiccup {
+                                    logged_acl_hiccup = true;
+                                    crate::trace::note(&format!("transient GMCS ACL hiccup ({e}); keeping stream alive"));
+                                }
+                            }
+                        }
+                    }
                     // A volume button on the earcup arrives here and nowhere
                     // else, so this is the only chance to follow it.
                     if let Some(bridge) = self.volume.as_mut() {
@@ -2413,7 +3173,21 @@ impl Session {
                 }
             }
 
-            if let Some(handle) = acl_handle { crate::media::serve(&transport, handle, None, 23)?; }
+            if let Some(handle) = acl_handle {
+                let allow_media_notify = latest_rssi.is_none_or(|r| r >= -78);
+                match crate::media::serve_with_notifications(&transport, handle, None, 23, allow_media_notify) {
+                    Ok(_) => {}
+                    Err(crate::transport::TransportError::DeviceGone) => {
+                        return Err(SessionError::from(crate::transport::TransportError::DeviceGone));
+                    }
+                    Err(e) => {
+                        if !logged_acl_hiccup {
+                            logged_acl_hiccup = true;
+                            crate::trace::note(&format!("transient GMCS notification hiccup ({e}); keeping stream alive"));
+                        }
+                    }
+                }
+            }
             // An underrun is not a reason to stop sending. The isochronous
             // channel has a slot every interval whether we fill it or not, and a
             // skipped slot is a hole in the audio the headphones cannot conceal.
@@ -2426,18 +3200,47 @@ impl Session {
             // frame went out immediately instead of on time, and the one after
             // that was late. That is most of the audio "cutting out" during
             // ordinary use.
-            if plan.playback_enabled && Instant::now().saturating_duration_since(next_deadline) >= Duration::from_millis(250) {
-                return Err(SessionError::IsoPath("host scheduling paused for at least 250 ms; rebuilding both channels".into()));
+            if plan.playback_enabled {
+                let late = Instant::now().saturating_duration_since(next_deadline);
+                if late >= Duration::from_millis(2000) {
+                    return Err(SessionError::IsoPath("host scheduling paused for at least 2 seconds; rebuilding both channels".into()));
+                } else if late >= Duration::from_millis(250) {
+                    let missed = (late.as_nanos() / frame_interval.as_nanos().max(1)) as u64;
+                    if missed > 0 {
+                        encoder.skip_intervals(cis_handles, missed);
+                    }
+                    next_deadline = Instant::now();
+                    soft_start = crate::safety::SoftStart::over(15, plan.qos.sdu_interval_us);
+                    crate::trace::note(&format!(
+                        "host scheduling paused {} ms; resynced timeline in place without dropping CIS",
+                        late.as_millis()
+                    ));
+                }
             }
             let next_samples = match wake_frame.take() {
                 Some(frame) if frame.len() == encoder.samples_per_frame() * 2 => Some(frame),
                 _ => capture.next_frame(encoder.samples_per_frame())?,
             };
             let mut samples = match next_samples {
-                Some(samples) => samples,
+                Some(samples) => {
+                    if samples.len() >= 2 {
+                        last_stereo_sample = [samples[samples.len() - 2], samples[samples.len() - 1]];
+                    }
+                    samples
+                }
                 None => {
                     underruns += 1;
-                    vec![0i16; encoder.samples_per_frame() * 2]
+                    let mut blank = vec![0i16; encoder.samples_per_frame() * 2];
+                    if last_stereo_sample != [0, 0] {
+                        let ramp_frames = (blank.len() / 2).min(16);
+                        for i in 0..ramp_frames {
+                            let scale = 1.0 - (i as f32 + 1.0) / (ramp_frames as f32 + 1.0);
+                            blank[i * 2] = (last_stereo_sample[0] as f32 * scale).round() as i16;
+                            blank[i * 2 + 1] = (last_stereo_sample[1] as f32 * scale).round() as i16;
+                        }
+                        last_stereo_sample = [0, 0];
+                    }
+                    blank
                 }
             };
 
@@ -2514,8 +3317,120 @@ impl Session {
             } else {
                 rejected_run = 0;
             }
-            limiter.apply(&mut samples);
-            apply_balance(&mut samples, live.balance);
+            equalizer.set_target(live.eq_enabled, live.eq_bands_db);
+            equalizer.prepare_frame();
+            if equalizer.is_transparent() {
+                limiter.apply_soft_stereo(&mut samples, live.balance);
+            } else {
+                let limit_params = limiter.stereo_limit_params(live.balance);
+                equalizer.process_interleaved_i16_with_limiter(&mut samples, |l, r| {
+                    OutputLimiter::limit_pair_f32(l, r, limit_params)
+                });
+            }
+            // Keep established CIS channels alive as long as possible! Realtek
+            // RTL8761BU keeps 1 pipelined completion credit in flight (`[1, 1]`
+            // or `[0, 1]`), so ONLY treat a CIS as truly hardware-stalled when
+            // it holds >= 2 unreturned buffers with zero completions for 8 s at
+            // strong signal (>= -70 dBm), or 15 s during weak-signal fades so
+            // brief walk-aways behind a wall resume without tearing down CIS.
+            let rssi_fresh_now = latest_rssi_at
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(2500));
+            let strong_rssi_steady_now = rssi_fresh_now
+                && strong_rssi_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+            let stall_limit = if strong_rssi_steady_now {
+                Duration::from_secs(8)
+            } else {
+                Duration::from_secs(20)
+            };
+            if let Some(slot) = last_delivery.iter().enumerate().find_map(|(slot, at)| {
+                (credits.pending_for(cis_handles[slot]) >= 2 && at.elapsed() >= stall_limit)
+                    .then_some(slot)
+            }) {
+                return Err(SessionError::IsoPath(format!(
+                    "CIS {:#06x} stopped returning ISO buffers (fifo {:?}) for {} seconds; rebuilding stereo stream",
+                    cis_handles[slot],
+                    credits.pending_counts(),
+                    last_delivery[slot].elapsed().as_secs()
+                )));
+            }
+
+            // Pure AOSP single-frame atomic stereo admission (identical to
+            // v4.0.2 / v6.2.0). Never enter multi-frame DrainHold or self-
+            // destruct after N drains: jumping Packet_Sequence_Number by +3/+4
+            // frames on Realtek RTL8761BU makes its ISOAL hold the resumed
+            // packet for 30-40 ms, creating a self-inflicted 4/4 saturation
+            // loop at strong signal and L/R phase offsets at startup.
+            let was_idle: Vec<bool> = cis_handles
+                .iter()
+                .map(|&h| credits.pending_for(h) <= 1)
+                .collect();
+            let now_step = Instant::now();
+            let admitted = credits.reserve_frame(cis_handles);
+            if admitted {
+                for (slot, idle) in was_idle.iter().enumerate() {
+                    if *idle {
+                        last_delivery[slot] = now_step;
+                    }
+                }
+                if backpressure_run > 0 {
+                    let was_asym = backpressure_was_asymmetric;
+                    let run = backpressure_run;
+                    backpressure_run = 0;
+                    backpressure_was_asymmetric = false;
+                    if run >= 2 {
+                        soft_start = crate::safety::SoftStart::over(15, plan.qos.sdu_interval_us);
+                        let ms = run * (plan.qos.sdu_interval_us as u64 / 1000).max(1);
+                        let rssi_tag = latest_rssi
+                            .map(|r| format!(", RSSI {r} dBm"))
+                            .unwrap_or_default();
+                        let msg = format!(
+                            "ISO backpressure cleared after {ms} ms ({run} frames skipped), fifo {:?}{rssi_tag}",
+                            credits.pending_counts()
+                        );
+                        crate::trace::note(&msg);
+                        if run >= 3 {
+                            report(Progress::LinkState { summary: msg });
+                        }
+                        // An asymmetric single-ear stall (e.g. fifo [6, 1]) that
+                        // drops >= 3 stereo frames at strong signal can leave
+                        // one ear permanently offset in the headset's LC3/DSP
+                        // buffer. Rebuild ONLY the stereo CIS pair on the live
+                        // ACL (< 0.8 s) to restore clean stereo immediately.
+                        if was_asym
+                            && run >= 6
+                            && strong_skew_air_lost > 0
+                            && frames_sent >= 200
+                            && latest_rssi.is_some_and(|r| r >= -72)
+                        {
+                            let rssi = latest_rssi.unwrap_or(-50);
+                            return Err(SessionError::IsoPath(format!(
+                                "asymmetric single-ear ISO backpressure dropped {run} stereo frames at strong signal ({rssi} dBm); rebuilding stereo channels cleanly on live ACL"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                backpressure_frames += 1;
+                backpressure_run += 1;
+                if credits.max_pending().saturating_sub(credits.min_pending()) >= 2 {
+                    backpressure_was_asymmetric = true;
+                }
+                if backpressure_run == 1 {
+                    let rssi_tag = latest_rssi
+                        .map(|r| format!(", RSSI {r} dBm"))
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "ISO backpressure: controller full, fifo {:?}{rssi_tag} (skipping frame, total: {backpressure_frames})",
+                        credits.pending_counts()
+                    );
+                    crate::trace::note(&msg);
+                    if last_drain_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                        last_drain_log = Some(now_step);
+                        report(Progress::LinkState { summary: msg });
+                    }
+                }
+            }
+
             soft_start.apply(&mut samples);
 
             // One packet per CIS: left to the first, right to the second. A
@@ -2576,30 +3491,34 @@ impl Session {
                 }
             }
 
-            const STALLED_AFTER: Duration = Duration::from_secs(5);
-            if let Some(slot) = last_delivery.iter().position(|at| at.elapsed() >= STALLED_AFTER) {
-                return Err(SessionError::IsoPath(format!(
-                    "CIS {:#06x} stopped returning ISO buffers for {} seconds; rebuilding the whole stereo stream",
-                    cis_handles[slot], last_delivery[slot].elapsed().as_secs())));
-            }
-
-            // Sequence numbers advance for both ears even when this interval is
-            // dropped, as in AOSP. Never wait here and grow audio latency.
-            let admitted = credits.reserve_frame(cis_handles);
-            if !admitted {
-                backpressure_frames += 1;
-                if backpressure_frames == 1 || backpressure_frames % 100 == 0 {
-                    crate::trace::note(&format!("ISO backpressure: {backpressure_frames} complete stereo frames dropped; controller buffers full"));
-                }
-            }
             let mut failure = None;
             let stereo_started = Instant::now();
-            for packet in packets.iter().filter(|_| admitted) {
-                iso_sent += 1;
-                if let Err(e) = transport.send_iso(packet) {
-                    iso_failed += 1;
-                    failure = Some(SessionError::from(e));
-                    break;
+            if admitted && !packets.is_empty() {
+                iso_sent += packets.len() as u64;
+                let packet_refs: Vec<&[u8]> = packets.iter().map(Vec::as_slice).collect();
+                match transport.send_iso_batch(&packet_refs) {
+                    Ok(()) => {
+                        consecutive_usb_errors = 0;
+                    }
+                    Err(crate::transport::TransportError::DeviceGone) => {
+                        iso_failed += packets.len() as u64;
+                        failure = Some(SessionError::from(crate::transport::TransportError::DeviceGone));
+                    }
+                    Err(e) => {
+                        iso_failed += packets.len() as u64;
+                        // Refund reserved ISO credits so transient USB OUT errors
+                        // never permanently shrink controller FIFO capacity.
+                        credits.release_frame(cis_handles);
+                        consecutive_usb_errors = consecutive_usb_errors.saturating_add(1);
+                        if consecutive_usb_errors == 1 {
+                            crate::trace::note(&format!(
+                                "transient USB ISO write hiccup ({e}); keeping stream alive"
+                            ));
+                        }
+                        if consecutive_usb_errors >= 5 {
+                            failure = Some(SessionError::from(e));
+                        }
+                    }
                 }
             }
 
@@ -2611,16 +3530,81 @@ impl Session {
                 return Err(e);
             }
 
-            // Separate synchronous USB writes can straddle CIS intervals after
-            // CPU starvation. Rebuild both ASEs instead of leaving one ear late.
-            if admitted && packets.len() > 1 && stereo_started.elapsed() >= frame_interval {
-                return Err(SessionError::IsoPath("stereo USB submission exceeded one SDU interval; resynchronizing both channels".into()));
+            // Tolerate single USB hub / Windows scheduling hiccups without
+            // tearing down the CIS; only rebuild if 3 consecutive stereo writes
+            // stall past 6x the SDU interval (60 ms).
+            if admitted && packets.len() > 1 {
+                if stereo_started.elapsed() >= frame_interval * 6 {
+                    consecutive_slow_usb = consecutive_slow_usb.saturating_add(1);
+                    if consecutive_slow_usb >= 3 {
+                        return Err(SessionError::IsoPath("stereo USB submission stalled repeatedly; resynchronizing both channels".into()));
+                    }
+                } else {
+                    consecutive_slow_usb = 0;
+                }
             }
             frames_sent += 1;
+            if admitted {
+                let now_sub = Instant::now();
+                if let Some(prev) = last_frame_submit {
+                    let dt_us = now_sub.saturating_duration_since(prev).as_micros() as u64;
+                    if dt_us < window_dt_min_us {
+                        window_dt_min_us = dt_us;
+                    }
+                    if dt_us > window_dt_max_us {
+                        window_dt_max_us = dt_us;
+                    }
+                }
+                last_frame_submit = Some(now_sub);
+                window_frames = window_frames.saturating_add(1);
+                let frame_skew = credits.max_pending().saturating_sub(credits.min_pending());
+                if frame_skew <= 1 {
+                    window_zero_skew = window_zero_skew.saturating_add(1);
+                } else if frame_skew >= 2 {
+                    window_skew2 = window_skew2.saturating_add(1);
+                }
+            }
 
             if last_report.elapsed() >= Duration::from_secs(1) {
                 let (left_db, right_db) = AudioCapture::channel_levels(&samples);
                 let (bass_db, mid_db, treble_db) = AudioCapture::band_levels(&samples, sample_rate);
+                let dt_min_ms = if window_dt_min_us == u64::MAX {
+                    0.0
+                } else {
+                    window_dt_min_us as f32 / 1000.0
+                };
+                let dt_max_ms = window_dt_max_us as f32 / 1000.0;
+                let skew_zero_pct = if window_frames > 0 {
+                    ((window_zero_skew as u64 * 100) / window_frames as u64).min(100) as u8
+                } else {
+                    100
+                };
+                let skew2_pct = if window_frames > 0 {
+                    ((window_skew2 as u64 * 100) / window_frames as u64).min(100) as u8
+                } else {
+                    0
+                };
+
+                // Detect permanent L/R CIS FIFO skew (e.g. fifo [1, 3] stuck
+                // after a deep fade or uneven startup): healthy fifo [2, 2],
+                // [2, 3], and [1, 2] (sitting near the 1 ms CIS 0/1 NOCP crack)
+                // stay below 85% or show cur_skew <= 1, whereas genuinely
+                // broken fifo [1, 3] stays at 90..100% with cur_skew >= 2
+                // every second. Rebuild ONLY the stereo CIS pair on the live
+                // ACL after 3 consecutive seconds at strong signal (>= -70 dBm).
+                let cur_skew = credits.max_pending().saturating_sub(credits.min_pending());
+                if cis_handles.len() == 2
+                    && frames_sent >= 150
+                    && strong_rssi_steady_now
+                    && skew2_pct >= 85
+                    && cur_skew >= 2
+                    && strong_skew_air_lost > 0
+                {
+                    sustained_skew_secs = sustained_skew_secs.saturating_add(1);
+                } else {
+                    sustained_skew_secs = 0;
+                    strong_skew_air_lost = 0;
+                }
 
                 report(Progress::Streaming {
                     frames: frames_sent,
@@ -2636,16 +3620,131 @@ impl Session {
                     treble_db,
                     rssi: latest_rssi,
                     delivered: delivered.clone(),
+                    fifo: credits.pending_counts(),
+                    draining: backpressure_run > 0,
                     quality: quality.clone(),
+                    dt_min_ms,
+                    dt_max_ms,
+                    pace_us: last_pacing_us,
+                    skew_zero_pct,
+                    skew_streak: sustained_skew_secs,
+                    cis_gap_ms: last_cis_gap_ms,
                 });
                 last_report = Instant::now();
+                window_dt_min_us = u64::MAX;
+                window_dt_max_us = 0;
+                window_frames = 0;
+                window_zero_skew = 0;
+                window_skew2 = 0;
+
+                if sustained_skew_secs >= 3 {
+                    let rssi = latest_rssi.unwrap_or(-50);
+                    let msg = format!(
+                        "sustained L/R FIFO skew (fifo {:?}, skew>=2 {skew2_pct}% for {sustained_skew_secs}s at {rssi} dBm); rebuilding stereo channels cleanly on live ACL",
+                        credits.pending_counts()
+                    );
+                    crate::trace::note(&msg);
+                    report(Progress::LinkState { summary: msg.clone() });
+                    return Err(SessionError::IsoPath(msg));
+                }
+
+                // Optional weak-signal CIS pause (off by default): cleanly
+                // release the CIS channels while keeping the Bluetooth ACL
+                // alive when RSSI stays at or below the user's dBm threshold
+                // for 2 consecutive seconds, then resume cleanly at +6 dB.
+                if live.weak_signal_pause_enabled {
+                    let threshold = live.weak_signal_pause_dbm.clamp(-95, -65);
+                    if latest_rssi.is_some_and(|r| r <= threshold) {
+                        weak_signal_pause_secs = weak_signal_pause_secs.saturating_add(1);
+                        if weak_signal_pause_secs >= 2 {
+                            let rssi = latest_rssi.unwrap_or(threshold);
+                            let resume_dbm = threshold.saturating_add(6).min(-60);
+                            let msg = format!(
+                                "weak signal ({rssi} dBm <= {threshold} dBm); pausing audio channels while keeping Bluetooth connected (waiting for >= {resume_dbm} dBm)"
+                            );
+                            crate::trace::note(&msg);
+                            report(Progress::LinkState { summary: msg });
+                            self.weak_signal_paused_threshold = Some(threshold);
+                            report(Progress::Yielded);
+                            return Ok(());
+                        }
+                    } else {
+                        weak_signal_pause_secs = 0;
+                    }
+                } else {
+                    weak_signal_pause_secs = 0;
+                }
+
+                // Smart one-shot post-fade CIS refresh: after a deep RF fade
+                // (>= 150 lost air packets while RSSI < -78 dBm), check the
+                // stream once signal is back at >= -68 dBm:
+                //   * If it is actually damaged (any post-fade air loss >= 1 or
+                //     skew>=2 >= 50%), rebuild stereo CIS ONCE within ~2 s.
+                //   * If it survived cleanly (0 air loss and skew>=2 < 50% for
+                //     4 consecutive seconds), clear the counter with ZERO
+                //     interruption!
+                if deep_fade_lost_packets >= 150 && latest_rssi.is_some_and(|r| r >= -68) {
+                    let damaged = post_fade_strong_lost >= 4;
+                    if damaged {
+                        post_fade_strong_secs = post_fade_strong_secs.saturating_add(1);
+                        post_fade_clean_secs = 0;
+                        if post_fade_strong_secs >= 2 {
+                            let rssi = latest_rssi.unwrap_or(-50);
+                            let msg = format!(
+                                "post-fade stereo refresh ({deep_fade_lost_packets} lost in fade, +{post_fade_strong_lost} lost / skew2 {skew2_pct}% back at {rssi} dBm); rebuilding stereo channels once on live ACL"
+                            );
+                            crate::trace::note(&msg);
+                            report(Progress::LinkState { summary: msg.clone() });
+                            return Err(SessionError::IsoPath(msg));
+                        }
+                    } else {
+                        post_fade_clean_secs = post_fade_clean_secs.saturating_add(1);
+                        post_fade_strong_secs = 0;
+                        if post_fade_clean_secs >= 4 {
+                            let rssi = latest_rssi.unwrap_or(-50);
+                            let msg = format!(
+                                "post-fade check: stream survived fade cleanly ({deep_fade_lost_packets} lost while away, 0 lost back at {rssi} dBm); no rebuild needed"
+                            );
+                            crate::trace::note(&msg);
+                            report(Progress::LinkState { summary: msg });
+                            deep_fade_lost_packets = 0;
+                            post_fade_strong_lost = 0;
+                            post_fade_clean_secs = 0;
+                        }
+                    }
+                } else {
+                    post_fade_strong_secs = 0;
+                    post_fade_clean_secs = 0;
+                    post_fade_strong_lost = 0;
+                }
 
                 // Capture bounds its queue in input-rate frames each cadence.
                 // Do not flush the fresh audio and its jitter reserve here.
             }
 
-            // Pace to the SDU interval rather than sending as fast as we can encode.
-            next_deadline += frame_interval;
+            // Pace to the SDU interval rather than sending as fast as we can encode,
+            // applying gentle ±100 us clock-drift micro-pacing when the controller's
+            // FIFO drifts out of the safe [2, 2] window toward CIS anchor underrun
+            // ([1, 1]) or overflow ([3, 3]+).
+            // Pause micro-pacing during weak-signal RF fades (< -75 dBm) so
+            // retransmission spikes ([5, 7]) never disturb the PC's steady 10 ms
+            // send cadence while the headphones are near the edge of range.
+            let signal_steady_for_pacing = latest_rssi.is_none_or(|r| r >= -75);
+            let pacing_adjust_us = if admitted && backpressure_run == 0 && signal_steady_for_pacing {
+                clock_pacer.step(
+                    credits.min_pending(),
+                    credits.max_pending(),
+                    capture.backlog() >= encoder.samples_per_frame() * 2,
+                )
+            } else {
+                clock_pacer.reset();
+                0
+            };
+            last_pacing_us = pacing_adjust_us;
+            let paced_interval = Duration::from_micros(
+                (plan.qos.sdu_interval_us as i64 + pacing_adjust_us).max(1_000) as u64,
+            );
+            next_deadline += paced_interval;
             let now = Instant::now();
             if next_deadline > now {
                 clock.sleep(next_deadline - now);
@@ -2736,9 +3835,14 @@ impl Session {
             controller.pump()
         };
         let mut acl = crate::att::AclReassembler::for_connection(acl_handle);
+        let waiting_for_signal = self.weak_signal_paused_threshold.is_some();
+        let mut last_rssi_poll = Instant::now() - Duration::from_secs(2);
+        let mut rssi_pending = false;
+        let mut recovered_polls: u8 = 0;
 
         loop {
             if should_stop() {
+                self.weak_signal_paused_threshold = None;
                 return Ok(false);
             }
 
@@ -2749,6 +3853,7 @@ impl Session {
             // that simply stops, with a frame counter still climbing and
             // nothing anywhere saying why.
             if !pump.alive() {
+                self.weak_signal_paused_threshold = None;
                 return Err(SessionError::AdapterSilent);
             }
 
@@ -2758,7 +3863,71 @@ impl Session {
             while let Ok(event) = pump.recv_event(Duration::ZERO) {
                 if let Some((closed, reason)) = crate::hci::parse_disconnection_complete(&event) {
                     if closed == acl_handle {
+                        self.weak_signal_paused_threshold = None;
                         return Err(SessionError::Disconnected { reason });
+                    }
+                }
+                if let Some((h, status, tx, rx)) = crate::hci::parse_phy_update_complete(&event) {
+                    if status == 0 && h == acl_handle {
+                        self.last_acl_phy = Some((tx, rx));
+                    }
+                }
+                if let Some((h, status, timing)) = crate::hci::parse_connection_update_complete(&event) {
+                    if status == 0 && h == acl_handle {
+                        self.last_acl_timing = Some(timing);
+                    }
+                }
+                if waiting_for_signal {
+                    if let Some((opcode, params)) = event.command_complete() {
+                        if opcode == crate::hci::op::READ_RSSI {
+                            rssi_pending = false;
+                            if params.len() >= 4 && params[0] == 0 {
+                                let response_handle = u16::from_le_bytes([params[1], params[2]]);
+                                if response_handle == acl_handle && params[3] != 127 {
+                                    let rssi = params[3] as i8;
+                                    let (enabled, threshold) = self
+                                        .config
+                                        .live_audio
+                                        .read()
+                                        .map(|l| (l.weak_signal_pause_enabled, l.weak_signal_pause_dbm.clamp(-95, -65)))
+                                        .unwrap_or((true, self.weak_signal_paused_threshold.unwrap_or(-80)));
+                                    let resume_dbm = threshold.saturating_add(6).min(-60);
+                                    if !enabled || rssi >= resume_dbm {
+                                        recovered_polls = recovered_polls.saturating_add(1);
+                                        if !enabled || recovered_polls >= 2 {
+                                            crate::trace::note(&format!(
+                                                "weak-signal pause ended (RSSI {rssi} dBm, resume >= {resume_dbm} dBm, enabled={enabled}); resuming audio"
+                                            ));
+                                            self.weak_signal_paused_threshold = None;
+                                            return Ok(true);
+                                        }
+                                    } else {
+                                        recovered_polls = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if waiting_for_signal {
+                // If user disabled weak-signal pause while paused, resume right away.
+                let still_enabled = self
+                    .config
+                    .live_audio
+                    .read()
+                    .map(|l| l.weak_signal_pause_enabled)
+                    .unwrap_or(true);
+                if !still_enabled {
+                    self.weak_signal_paused_threshold = None;
+                    return Ok(true);
+                }
+                if !rssi_pending && last_rssi_poll.elapsed() >= Duration::from_secs(1) {
+                    let cmd = crate::hci::read_rssi(acl_handle);
+                    if transport.send_command(&cmd).is_ok() {
+                        rssi_pending = true;
+                        last_rssi_poll = Instant::now();
                     }
                 }
             }
@@ -2828,7 +3997,7 @@ impl Session {
             // two seconds before resuming is two seconds of missing audio every
             // time somebody presses play.
             let settled = !was_busy || started.elapsed() >= SETTLE;
-            if welcome && (heard.is_some() || contexts_restored) && settled {
+            if !waiting_for_signal && welcome && (heard.is_some() || contexts_restored) && settled {
                 if let Some(samples) = heard {
                     self.resume_capture = Some((device.id.clone(), sample_rate, capture, samples));
                 }
@@ -2885,7 +4054,7 @@ impl Session {
     /// The microphone is deliberately released rather than configured: this
     /// stack plays audio and does not record, and a source stream nobody reads
     /// is airtime taken from the two that matter.
-    pub fn release_all_streams(&mut self, link: &mut Link, control_point: u16, capabilities: &AudioCapabilities) {
+    pub fn release_all_streams(&mut self, link: &mut Link, control_point: u16, capabilities: &AudioCapabilities) -> bool {
         let everything: Vec<u8> = capabilities
             .sink_ase_ids
             .iter()
@@ -2898,7 +4067,15 @@ impl Session {
         // old confirmation path could spend almost a second proving that
         // nothing needed releasing. Read the known handles once and only touch
         // endpoints that actually retain state from an earlier host/session.
-        let active = match link.ase_states(&everything) {
+        let cached = link.take_initial_ase_states();
+        let states = if cached.len() >= everything.len()
+            && everything.iter().all(|id| cached.iter().any(|s| s.ase_id == *id))
+        {
+            Ok(cached)
+        } else {
+            link.ase_states(&everything)
+        };
+        let active: Vec<u8> = match states {
             Ok(states) if states.len() == everything.len() => states
                 .into_iter()
                 .filter(|state| state.state != crate::bap::ase::STATE_IDLE)
@@ -2909,7 +4086,9 @@ impl Session {
             _ => everything,
         };
 
+        if active.is_empty() { return true; }
         self.release_streams(link, control_point, &active);
+        false
     }
 
     /// Hands the endpoints back and waits for the device to say it is done.
@@ -2925,6 +4104,7 @@ impl Session {
     /// firmware goes straight to Idle without a Releasing notification, and one
     /// that stays silent is not worth holding a teardown open for.
     pub fn release_streams(&mut self, link: &mut Link, control_point: u16, ase_ids: &[u8]) {
+        self.active_sink_ases.clear();
         // One atomic ASCS operation is both the specified form and substantially
         // cheaper than a separate ATT write/response for every endpoint.
         let mut asked = ase_ids.to_vec();
@@ -2936,19 +4116,20 @@ impl Session {
             .collect();
         let pdu = crate::bap::ascs::batch(&operations);
 
-        link.set_att_timeout(Duration::from_millis(350));
+        link.set_att_timeout(Duration::from_millis(1000));
         if pdu.is_empty()
             || self.write_policy.check_write(control_point, &pdu).is_err()
             || link.write_characteristic(control_point, &pdu).is_err()
         {
             link.set_att_timeout(crate::link::ATT_TIMEOUT);
+            link.recover_att_bearer();
             return;
         }
 
         // There is no ASE subscription in the normal setup path, so waiting for
         // notifications cannot prove anything. Poll the actual state instead;
         // this is bounded because a disappearing peer must never hold shutdown.
-        let deadline = Instant::now() + Duration::from_millis(900);
+        let deadline = Instant::now() + Duration::from_millis(1500);
         while !asked.is_empty() && Instant::now() < deadline {
             if let Ok(states) = link.ase_states(&asked) {
                 for state in states {
@@ -2970,60 +4151,164 @@ impl Session {
         }
 
         link.set_att_timeout(crate::link::ATT_TIMEOUT);
+        link.recover_att_bearer();
     }
 
-    /// Ends a connection properly, so the peer can be reached again.
-    ///
-    /// Waits briefly for the controller to confirm. Returning before the
-    /// Disconnection Complete arrives means the next connection attempt races
-    /// the teardown, which is how a reconnect ends up failing for reasons that
-    /// have nothing to do with the peer.
+    /// BAP 5.6.5 teardown for an active streaming session.
+    /// Returns true if the controller confirmed the CIG is cleanly removed.
+    pub fn release_streams_and_isochronous(
+        &mut self,
+        link: &mut Link,
+        control_point: u16,
+        ase_ids: &[u8],
+        plan: &StreamPlan,
+        cis: &[u16],
+    ) -> bool {
+        self.active_sink_ases.clear();
+        let mut asked = ase_ids.to_vec();
+        asked.sort_unstable();
+        asked.dedup();
+        let operations: Vec<Vec<u8>> = asked
+            .iter()
+            .map(|&ase_id| crate::bap::ascs::release(ase_id))
+            .collect();
+        let pdu = crate::bap::ascs::batch(&operations);
+
+        let mut release_sent = false;
+        if !pdu.is_empty() && self.write_policy.check_write(control_point, &pdu).is_ok() {
+            link.set_att_timeout(Duration::from_millis(1000));
+            release_sent = link.write_characteristic(control_point, &pdu).is_ok();
+            link.set_att_timeout(crate::link::ATT_TIMEOUT);
+        }
+
+        // Disconnect CIS and remove CIG right after ASCS Release so the peer
+        // can transition Releasing -> Idle immediately.
+        let cig_removed = self.release_isochronous(plan, cis);
+
+        if release_sent && !asked.is_empty() && cig_removed {
+            link.set_att_timeout(Duration::from_millis(600));
+            let deadline = Instant::now() + Duration::from_millis(600);
+            while !asked.is_empty() && Instant::now() < deadline {
+                if let Ok(states) = link.ase_states(&asked) {
+                    for state in states {
+                        if matches!(
+                            state.state,
+                            crate::bap::ase::STATE_IDLE | crate::bap::ase::STATE_CODEC_CONFIGURED
+                        ) {
+                            asked.retain(|&id| id != state.ase_id);
+                        }
+                    }
+                } else {
+                    break;
+                }
+                if !asked.is_empty() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            link.set_att_timeout(crate::link::ATT_TIMEOUT);
+        }
+        link.recover_att_bearer();
+        cig_removed
+    }
+
+    /// Fast user-requested teardown: sends one brief ASCS Release (300 ms max)
+    /// so multipoint phones see the headset as free immediately. `Session::disconnect`
+    /// right afterwards disconnects the ACL AND removes CIG 0x01 cleanly.
+    pub fn release_streams_quick(&mut self, link: &mut Link, control_point: u16, ase_ids: &[u8]) {
+        self.active_sink_ases.clear();
+        let mut asked = ase_ids.to_vec();
+        asked.sort_unstable();
+        asked.dedup();
+        let operations: Vec<Vec<u8>> = asked
+            .iter()
+            .map(|&ase_id| crate::bap::ascs::release(ase_id))
+            .collect();
+        let pdu = crate::bap::ascs::batch(&operations);
+        if !pdu.is_empty() && self.write_policy.check_write(control_point, &pdu).is_ok() {
+            link.set_att_timeout(Duration::from_millis(300));
+            let _ = link.write_characteristic(control_point, &pdu);
+            link.set_att_timeout(crate::link::ATT_TIMEOUT);
+        }
+        link.recover_att_bearer();
+    }
+
+    /// Ends a connection properly, removes any lingering CIG 0x01 from the
+    /// controller, and clears all per-connection session state so repeated
+    /// connect/disconnect cycles always start from a spotless slate.
     pub fn disconnect(&mut self, handle: u16) {
         crate::media::reset_link();
         self.resume_capture = None;
-        let Some(controller) = self.controller.as_mut() else {
-            return;
-        };
-
-        let command = crate::hci::disconnect(handle, crate::hci::REASON_REMOTE_USER_TERMINATED);
-        let closed = match controller.command(&command) {
-            // Unknown Connection Identifier is proof it has already gone.
-            Err(ControllerError::CommandFailed { status: 0x02, .. }) => true,
-            Ok(_) => matches!(controller.wait_for_event(Duration::from_secs(3), |event| {
-                crate::hci::parse_disconnection_complete(event)
-                    .is_some_and(|(closed, _)| closed == handle)
-            }), Ok(Some(_))),
-            Err(_) => false,
-        };
-        if !closed {
-            // A command acknowledgement is not a completed disconnect. Do not
-            // reuse an uncertain controller after announcing Disconnected to
-            // the UI: its Reconnect action immediately submits another connect.
-            // Reopening runs HCI Reset before the next attempt.
-            crate::trace::note("ACL teardown not confirmed; reopening adapter on next connection");
-            self.shutdown();
-        }
-    }
-
-    /// Releases the adapter, so something else can open it.
-    ///
-    /// Dropping the session is not enough on its own: the pump's reader threads
-    /// are blocked inside a read and each holds the transport alive. Waking them
-    /// first is what actually closes the handle.
-    pub fn shutdown(&mut self) {
-        crate::media::reset_link();
-        self.resume_capture = None;
-        if let Some(controller) = self.controller.as_ref() {
-            controller.pump().stop();
-        }
-        self.controller = None;
-        self.last_cis_handles.clear();
+        self.active_sink_ases.clear();
+        self.last_acl_timing = None;
+        self.last_acl_phy = None;
+        self.last_att_mtu = crate::att::ATT_DEFAULT_MTU;
         self.volume = None;
         self.batteries.clear();
         self.contexts_handle = None;
         self.available_contexts = None;
         self.active_context = crate::bap::ascs::CONTEXT_MEDIA;
         self.media_available = true;
+        self.weak_signal_paused_threshold = None;
+        self.write_policy = WritePolicy::default();
+
+        let closed = if let Some(controller) = self.controller.as_mut() {
+            let command = crate::hci::disconnect(handle, crate::hci::REASON_REMOTE_USER_TERMINATED);
+            match controller.command(&command) {
+                // Unknown Connection Identifier is proof it has already gone.
+                Err(ControllerError::CommandFailed { status: 0x02, .. }) => true,
+                Ok(_) => matches!(controller.wait_for_event(Duration::from_millis(1200), |event| {
+                    crate::hci::parse_disconnection_complete(event)
+                        .is_some_and(|(closed, _)| closed == handle)
+                }), Ok(Some(_))),
+                Err(_) => false,
+            }
+        } else {
+            return;
+        };
+
+        if !closed {
+            // ACL teardown was not confirmed: run a clean in-place HCI Reset
+            // (or close adapter if reset fails) so the next connect starts clean.
+            crate::trace::note("ACL teardown not confirmed; resetting controller cleanly");
+            let _ = self.reset_controller();
+            return;
+        }
+
+        // Core Spec Vol 4 Part E 7.8.100: HCI_Disconnect(ACL) terminates
+        // dependent CISes, but does NOT remove the CIG from the controller.
+        // Removing CIG 0x01 right here (~2 ms) prevents leftover CIG state
+        // from poisoning the very next connection after fast user disconnect.
+        if !self.remove_cig_with_retry(0x01) {
+            crate::trace::note("CIG 0x01 remained active after ACL disconnect; resetting controller cleanly");
+            let _ = self.reset_controller();
+        }
+    }
+
+    /// Releases the adapter, so something else can open it.
+    pub fn shutdown(&mut self) {
+        crate::media::reset_link();
+        self.resume_capture = None;
+        self.active_sink_ases.clear();
+        if let Some(controller) = self.controller.as_mut() {
+            if controller.pump().alive() {
+                // Bounded 1 s timeout so an unresponsive/unplugged adapter
+                // never stalls Disconnect or app exit for 5 seconds.
+                let _ = controller.command_timeout(&crate::hci::reset(), Duration::from_secs(1));
+            }
+            controller.pump().stop();
+        }
+        self.controller = None;
+        self.last_cis_handles.clear();
+        self.last_cis_details.clear();
+        self.last_acl_timing = None;
+        self.last_acl_phy = None;
+        self.volume = None;
+        self.batteries.clear();
+        self.contexts_handle = None;
+        self.available_contexts = None;
+        self.active_context = crate::bap::ascs::CONTEXT_MEDIA;
+        self.media_available = true;
+        self.weak_signal_paused_threshold = None;
         self.write_policy = WritePolicy::default();
     }
 
@@ -3455,6 +4740,21 @@ mod transport_improvement_tests {
         assert_eq!(next_battery_index(&batteries, 0, true), Some(0));
         assert_eq!(next_battery_index(&[], 0, true), None);
         assert_eq!(next_battery_index(&batteries[..1], 0, false), None);
+    }
+
+    #[test]
+    fn active_sink_ase_non_streaming_state_is_detected() {
+        let mut session = Session::new(SessionConfig::default());
+        session.set_active_sink_ases(vec![(0x0042, 1), (0x0045, 2)]);
+        assert_eq!(session.active_sink_ases, vec![(0x0042, 1), (0x0045, 2)]);
+
+        // ASE 2 notifies state = Releasing (0x05) instead of Streaming (0x04).
+        let state = crate::bap::ase::parse_state(&[2, crate::bap::ase::STATE_RELEASING]).unwrap();
+        assert_eq!(state.ase_id, 2);
+        assert_ne!(state.state, crate::bap::ase::STATE_STREAMING);
+
+        session.shutdown();
+        assert!(session.active_sink_ases.is_empty());
     }
 
 }

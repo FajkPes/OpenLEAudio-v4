@@ -86,6 +86,11 @@ impl CommandFlow {
             _ => return false,
         };
         self.credits = credits;
+        if opcode == crate::hci::op::RESET {
+            self.queued.clear();
+            self.pending.clear();
+            return false;
+        }
         if let Some(index) = self.pending.iter().position(|(pending, _)| *pending == opcode) {
             self.pending.remove(index).1
         } else { false }
@@ -338,11 +343,46 @@ impl UsbTransport {
         if wait.timed_out() && state.credits == 0 {
             return Err(TransportError::Usb("controller did not return HCI command credits".into()));
         }
+        if state.pending.len() >= 16 {
+            state.pending.drain(..8);
+        }
         state.credits -= 1;
         let result = self.send_command_raw(packet);
         if result.is_err() { state.credits += 1; ready.notify_all(); }
         else { state.pending.push((u16::from_le_bytes([packet[0], packet[1]]), false)); }
         result
+    }
+
+    /// Sends an HCI command only if a controller command credit is immediately
+    /// available, without ever blocking the caller.
+    ///
+    /// Used for non-essential diagnostic polls (RSSI, ISO link quality) from
+    /// the real-time audio loop so a slow or busy controller never stalls ISO
+    /// packet pacing.
+    pub fn try_send_command(&self, packet: &[u8]) -> Result<bool> {
+        if packet.len() < 3 || packet.len() > 255 + 3 {
+            return Err(TransportError::PacketTooLarge(packet.len()));
+        }
+
+        let (lock, ready) = &*self.command_flow;
+        let mut state = lock
+            .lock()
+            .map_err(|_| TransportError::Usb("HCI command lock poisoned".into()))?;
+        if state.credits == 0 {
+            return Ok(false);
+        }
+        state.credits -= 1;
+        let result = self.send_command_raw(packet);
+        if result.is_err() {
+            state.credits += 1;
+            ready.notify_all();
+            result.map(|()| false)
+        } else {
+            state
+                .pending
+                .push((u16::from_le_bytes([packet[0], packet[1]]), false));
+            Ok(true)
+        }
     }
 
     fn send_command_raw(&self, packet: &[u8]) -> Result<()> {
@@ -408,7 +448,7 @@ impl UsbTransport {
 
         self.interface
             .write_pipe(self.acl_out_endpoint, packet)
-            .map_err(|e| TransportError::Usb(e.to_string()))
+            .map_err(write_error)
     }
 
     /// Sends an HCI ISO data packet - the encoded audio itself.
@@ -432,15 +472,32 @@ impl UsbTransport {
     /// multiple of the endpoint's packet size and a 108 byte ISO packet is not
     /// a multiple of 63.
     pub fn send_iso(&self, packet: &[u8]) -> Result<()> {
-        if packet.len() > MAX_ACL_LEN {
-            return Err(TransportError::PacketTooLarge(packet.len()));
+        self.send_iso_batch(&[packet])
+    }
+
+    /// Submits one or more ISO packets back-to-back over the bulk OUT pipe so
+    /// stereo L+R frames experience minimal inter-channel USB scheduling jitter.
+    pub fn send_iso_batch(&self, packets: &[&[u8]]) -> Result<()> {
+        for &packet in packets {
+            if packet.len() > MAX_ACL_LEN {
+                return Err(TransportError::PacketTooLarge(packet.len()));
+            }
+            crate::trace::packet(crate::trace::Wire::IsoOut, packet);
         }
 
-        crate::trace::packet(crate::trace::Wire::IsoOut, packet);
-
-        self.interface
-            .write_pipe(self.acl_out_endpoint, packet)
-            .map_err(|e| TransportError::Usb(e.to_string()))
+        match self.interface.write_pipe_batch(self.acl_out_endpoint, packets) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let err = write_error(e);
+                if !matches!(err, TransportError::DeviceGone) {
+                    // Clear a transient bulk-OUT pipe stall immediately so the
+                    // next stereo ISO frame can transmit without cascading into
+                    // 5 consecutive errors and tearing down the Bluetooth link.
+                    self.interface.reset_pipe(self.acl_out_endpoint);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Wakes every blocked reader, so the threads holding this can finish.
@@ -484,6 +541,13 @@ impl UsbTransport {
 fn read_error(error: crate::winusb::WinUsbError) -> TransportError {
     match error {
         crate::winusb::WinUsbError::Pipe { code: 121, .. } => TransportError::ReadTimeout,
+        crate::winusb::WinUsbError::Pipe { code: 1167 | 6, .. } => TransportError::DeviceGone,
+        other => TransportError::Usb(other.to_string()),
+    }
+}
+
+fn write_error(error: crate::winusb::WinUsbError) -> TransportError {
+    match error {
         crate::winusb::WinUsbError::Pipe { code: 1167 | 6, .. } => TransportError::DeviceGone,
         other => TransportError::Usb(other.to_string()),
     }
@@ -553,5 +617,23 @@ mod command_flow_tests {
             assert!(!flow.acknowledge(raw)); assert_eq!(flow.credits, 0);
         }
         flow.acknowledge(&[0x0e,4,1,3,0x0c,0]); assert_eq!(flow.credits,1);
+    }
+    #[test]
+    fn hci_reset_clears_queued_and_pending_background_commands() {
+        let mut flow = CommandFlow::new();
+        flow.credits = 0;
+        flow.queued.push_back(vec![0x13, 0x20, 0]);
+        flow.pending.push((0x2013, true));
+        // HCI_Reset (0x0C03) Command Complete
+        assert!(!flow.acknowledge(&[0x0e, 4, 1, 0x03, 0x0c, 0x00]));
+        assert_eq!(flow.credits, 1);
+        assert!(flow.queued.is_empty());
+        assert!(flow.pending.is_empty());
+    }
+    #[test]
+    fn write_error_distinguishes_unplug_from_transient_stall() {
+        assert!(matches!(write_error(crate::winusb::WinUsbError::Pipe { pipe: 0x02, code: 1167 }), TransportError::DeviceGone));
+        assert!(matches!(write_error(crate::winusb::WinUsbError::Pipe { pipe: 0x02, code: 6 }), TransportError::DeviceGone));
+        assert!(matches!(write_error(crate::winusb::WinUsbError::Pipe { pipe: 0x02, code: 31 }), TransportError::Usb(_)));
     }
 }

@@ -126,6 +126,7 @@ pub struct Controller {
     /// gets to choose, because the cost of a longer value is only that a link
     /// that really has died takes proportionally longer to be noticed.
     supervision_timeout: u16,
+    pub last_connection_timing: Option<hci::AclConnectionTiming>,
 }
 
 impl Controller {
@@ -137,6 +138,7 @@ impl Controller {
     pub fn open_with_command_style(style: CommandStyle) -> Result<Self> {
         let mut transport = UsbTransport::open_first()?;
         transport.set_command_style(style);
+        hci::set_min_supervision_timeout(0x03E8);
         let pump = Rc::new(HciPump::start(transport.clone()));
 
         Ok(Self {
@@ -147,6 +149,7 @@ impl Controller {
             local_address: None,
             extended_scan: false,
             supervision_timeout: 0x03E8, // 10 s
+            last_connection_timing: None,
         })
     }
 
@@ -188,12 +191,36 @@ impl Controller {
         self.command(&hci::write_le_host_supported())?;
         self.command(&hci::le_set_host_feature(CONNECTED_ISOCHRONOUS_STREAMS, true))?;
 
+        // Every Bluetooth 5.2+ LE Audio controller supports LE Extended
+        // Create Connection (0x2043). Default to extended mode right after
+        // initialization so direct connects (including after an adapter reset
+        // or when using a cached device) do not silently downgrade to legacy
+        // LE Create Connection with 50% scan duty cycle.
+        self.extended_scan = true;
+
         Ok(())
+    }
+
+    /// Resets the controller in place and re-applies standard LE Audio host
+    /// initialization without closing WinUSB handles (~50 ms). Used to recover
+    /// from wedged initiator (`0x3E` storms) or stuck CIG (`0x0C`) states.
+    pub fn reset_and_reinitialize(&mut self) -> Result<()> {
+        self.clear_queued_events();
+        while self.pump.try_recv_event().is_some() {}
+        self.pump.discard_acl();
+        self.last_connection_timing = None;
+        self.initialize()
     }
 
     /// Sends a command and returns its return parameters, minus the status byte
     /// check which is done here.
     pub fn command(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
+        self.command_timeout(packet, COMMAND_TIMEOUT)
+    }
+
+    /// Sends a command with an explicit wait deadline (e.g. shorter timeout on
+    /// shutdown so an unresponsive adapter never stalls app exit for 5 s).
+    pub fn command_timeout(&mut self, packet: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         if packet.len() < 2 {
             return Err(ControllerError::MalformedEvent);
         }
@@ -218,22 +245,23 @@ impl Controller {
         // while the response was sitting a few events further down the queue.
         // It only ever showed up on the busiest path, which is the worst kind of
         // bug to own: absent from every simple test.
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = Instant::now() + timeout;
+        let mut deferred = Vec::new();
 
-        loop {
+        let result = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(ControllerError::NoResponse(opcode));
+                break Err(ControllerError::NoResponse(opcode));
             }
 
             let event = match self.pump.recv_event(remaining) {
                 Ok(event) => event,
-                Err(_) => return Err(ControllerError::NoResponse(opcode)),
+                Err(_) => break Err(ControllerError::NoResponse(opcode)),
             };
 
             if let Some((completed, params)) = event.command_complete() {
                 if completed == opcode {
-                    return match params.first() {
+                    break match params.first() {
                         Some(&0x00) | None => Ok(params.to_vec()),
                         Some(&status) => Err(ControllerError::CommandFailed { opcode, status }),
                     };
@@ -242,7 +270,7 @@ impl Controller {
 
             if let Some((status, pending)) = event.command_status() {
                 if pending == opcode {
-                    return if status == 0x00 {
+                    break if status == 0x00 {
                         Ok(Vec::new())
                     } else {
                         Err(ControllerError::CommandFailed { opcode, status })
@@ -250,8 +278,13 @@ impl Controller {
                 }
             }
 
-            self.queued_events.push_back(event);
+            deferred.push(event);
+        };
+
+        if !deferred.is_empty() {
+            self.pump.put_back_events(deferred);
         }
+        result
     }
 
     /// Find a pending ACL disconnect without consuming other connections' events.
@@ -367,6 +400,7 @@ impl Controller {
     pub fn set_supervision_timeout(&mut self, timeout: Duration) {
         let units = (timeout.as_millis() / 10).clamp(1, u16::MAX as u128) as u16;
         self.supervision_timeout = hci::clamp_supervision(units);
+        hci::set_min_supervision_timeout(self.supervision_timeout);
     }
 
     pub fn used_extended_scan(&self) -> bool {
@@ -482,16 +516,16 @@ impl Controller {
                 Err(e) => {
                     // Put back what was collected before giving up, so an error
                     // here does not also lose a disconnection nobody has read.
-                    for event in keep.into_iter().rev() {
-                        self.queued_events.push_front(event);
+                    if !keep.is_empty() {
+                        self.pump.put_back_events(keep);
                     }
                     return Err(e);
                 }
             }
         };
 
-        for event in keep.into_iter().rev() {
-            self.queued_events.push_front(event);
+        if !keep.is_empty() {
+            self.pump.put_back_events(keep);
         }
 
         Ok(found)
@@ -529,15 +563,55 @@ impl Controller {
         while self.pump.try_recv_event().is_some() {}
         self.pump.discard_acl();
 
-        // Match the generation used for scanning. A controller is entitled to
-        // refuse a legacy connection request after extended scanning, and this
-        // one is a Bluetooth 6.0 part where that is a real possibility.
-        let request = if self.extended_scan {
+        // Prefer LE Extended Create Connection on BT 5.2+ controllers, falling
+        // back to legacy only if the controller explicitly refuses the extended
+        // command. If the controller returns 0x0C (Command Disallowed) due to a
+        // leftover initiator state, cancel and drain once before retrying.
+        let mut request = if self.extended_scan {
             hci::le_extended_create_connection(peer, address_type, self.supervision_timeout)
         } else {
             hci::le_create_connection(peer, address_type, self.supervision_timeout)
         };
-        self.command(&request)?;
+        match self.command(&request) {
+            Ok(_) => {}
+            Err(ControllerError::CommandFailed { status: 0x01 | 0x11, .. }) if self.extended_scan => {
+                self.extended_scan = false;
+                request = hci::le_create_connection(peer, address_type, self.supervision_timeout);
+                self.command(&request)?;
+            }
+            Err(ControllerError::CommandFailed { status: 0x0C, .. }) => {
+                crate::trace::note("LE Create Connection returned 0x0C (Command Disallowed); clearing stale initiator state");
+                let _ = self.command(&hci::le_create_connection_cancel());
+                if let Ok(Some(ev)) = self.wait_for_event(Duration::from_millis(500), |e| e.connection_result().is_some()) {
+                    if let Some((0, stray, _)) = ev.connection_result() {
+                        let _ = self.command(&hci::disconnect(stray, hci::REASON_REMOTE_USER_TERMINATED));
+                        let _ = self.wait_for_event(Duration::from_millis(800), |e| {
+                            hci::parse_disconnection_complete(e).is_some_and(|(closed, _)| closed == stray)
+                        });
+                    }
+                }
+                self.clear_queued_events();
+                while self.pump.try_recv_event().is_some() {}
+                std::thread::sleep(Duration::from_millis(60));
+                if let Err(err) = self.command(&request) {
+                    if matches!(err, ControllerError::CommandFailed { status: 0x0C, .. }) {
+                        // Still wedged (e.g. phantom ACL/CIG from earlier crash):
+                        // perform a clean in-place HCI Reset and retry once.
+                        crate::trace::note("controller still returned 0x0C; running clean HCI Reset before retrying connect");
+                        self.reset_and_reinitialize()?;
+                        request = if self.extended_scan {
+                            hci::le_extended_create_connection(peer, address_type, self.supervision_timeout)
+                        } else {
+                            hci::le_create_connection(peer, address_type, self.supervision_timeout)
+                        };
+                        self.command(&request)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
 
         // Only successful events have a valid peer address. On failure every
         // parameter except Status is undefined (Core Vol 4 Part E 4.1.1).
@@ -548,48 +622,44 @@ impl Controller {
             &should_stop,
         )?;
 
-        match event.and_then(|e| e.connection_result()) {
-            Some((0x00, handle, _)) => Ok(Some(handle)),
-            Some((status, _, _)) => {
-                // The controller said why. Passing that on is the difference
-                // between a fixable report and "did not complete".
-                Err(ControllerError::CommandFailed {
+        self.last_connection_timing = None;
+        match event {
+            Some(ref e) => match e.connection_result() {
+                Some((0x00, handle, _)) => {
+                    self.last_connection_timing = e.connection_timing();
+                    Ok(Some(handle))
+                }
+                Some((status, _, _)) => Err(ControllerError::CommandFailed {
                     opcode: u16::from_le_bytes([request[0], request[1]]),
                     status,
-                })
-            }
+                }),
+                None => Ok(None),
+            },
             None => {
-                // Nothing arrived in time. The controller is still trying, and
-                // it stays in the initiating state until it is told otherwise -
-                // every later LE Create Connection is then answered with
-                // "command disallowed".
-                //
-                // Sending the cancel is not enough on its own. The cancel is
-                // acknowledged immediately, but the attempt it aborts reports
-                // separately afterwards, as a Connection Complete carrying
-                // status 0x02. Returning before that arrives leaves the event in
-                // the queue for the *next* attempt to find, where it is read as
-                // that attempt's answer and fails it instantly - so a retry
-                // could never succeed, however long the peer had been back in
-                // range. This is why reconnecting by hand worked (the gap
-                // between two clicks is long enough for the event to be
-                // discarded by the next attempt's initial flush) while a prompt
-                // automatic retry did not.
-                let _ = self.command(&hci::le_create_connection_cancel());
-                let completion = self.wait_for_event(Duration::from_secs(2), |e| {
+                // Nothing arrived in time or user canceled. The controller stays
+                // in the initiating state until canceled; if cancel returns 0x0C
+                // that means Connection Complete already fired and is arriving.
+                let cancel_res = self.command(&hci::le_create_connection_cancel());
+                let wait_cancel = if cancel_res.is_ok() {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(500)
+                };
+                let completion = self.wait_for_event(wait_cancel, |e| {
                     connection_attempt_completed(e, peer)
                 })?;
-                // Create Connection can win the race with Cancel. A successful
-                // completion is then a live ACL, not a canceled attempt. Adopt
-                // it after a timeout, or explicitly close it after user cancel.
-                if let Some((0, handle, _)) = completion.and_then(|e| e.connection_result()) {
-                    if !should_stop() {
-                        return Ok(Some(handle));
+                if let Some(ref e) = completion {
+                    if let Some((0, handle, _)) = e.connection_result() {
+                        if !should_stop() {
+                            self.last_connection_timing = e.connection_timing();
+                            return Ok(Some(handle));
+                        }
+                        if self.command(&hci::disconnect(handle, hci::REASON_REMOTE_USER_TERMINATED)).is_ok() {
+                            let _ = self.wait_for_event(Duration::from_millis(1200), |ev| {
+                                hci::parse_disconnection_complete(ev).is_some_and(|(closed, _)| closed == handle)
+                            });
+                        }
                     }
-                    self.command(&hci::disconnect(handle, hci::REASON_REMOTE_USER_TERMINATED))?;
-                    self.wait_for_event(Duration::from_secs(3), |e| {
-                        hci::parse_disconnection_complete(e).is_some_and(|(closed, _)| closed == handle)
-                    })?;
                 }
                 self.clear_queued_events();
                 while self.pump.try_recv_event().is_some() {}
@@ -605,12 +675,27 @@ impl Controller {
         long_term_key: &[u8; 16],
         timeout: Duration,
     ) -> Result<bool> {
+        self.enable_encryption_until(handle, long_term_key, timeout, || false)
+    }
+
+    /// Starts encryption and allows early cancellation when `should_stop` fires.
+    pub fn enable_encryption_until<S: Fn() -> bool>(
+        &mut self,
+        handle: u16,
+        long_term_key: &[u8; 16],
+        timeout: Duration,
+        should_stop: S,
+    ) -> Result<bool> {
         self.command(&hci::le_enable_encryption(handle, long_term_key))?;
 
-        let event = self.wait_for_event(timeout, |e| {
-            hci::parse_encryption_result(e).map(|(h, _, _)| h) == Some(handle)
-                || hci::parse_disconnection_complete(e).map(|(h, _)| h) == Some(handle)
-        })?;
+        let event = self.wait_for_event_until(
+            timeout,
+            |e| {
+                hci::parse_encryption_result(e).map(|(h, _, _)| h) == Some(handle)
+                    || hci::parse_disconnection_complete(e).map(|(h, _)| h) == Some(handle)
+            },
+            should_stop,
+        )?;
         let event = event.ok_or(ControllerError::EventTimeout)?;
         if let Some((_, reason)) = hci::parse_disconnection_complete(&event) {
             return Err(ControllerError::Disconnected { reason });

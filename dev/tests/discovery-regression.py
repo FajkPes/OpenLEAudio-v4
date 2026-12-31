@@ -28,6 +28,7 @@ public class Program {
     private readonly ObservableCollection<DeviceRow> _found = new();
     private readonly ObservableCollection<DeviceRow> _paired = new();
     private readonly Dictionary<string,string> _discoveredNames = new(StringComparer.OrdinalIgnoreCase);
+    private string? _connectedAddress;
     private static string Text(JsonElement j, string key) => j.GetProperty(key).GetString() ?? "";
     private void Report(string address, string name, int rssi = -50, bool le = false) {
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(new { address, name, rssi, leAudio=le, paired=false }));

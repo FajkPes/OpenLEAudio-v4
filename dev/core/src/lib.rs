@@ -18,7 +18,7 @@ pub const STACK_PROVENANCE: &str =
 
 /// The name this build answers to. Version 1 is a separate program that must
 /// keep working, so the two must not be confusable.
-pub const BUILD_NAME: &str = "OpenLEAudio 4";
+pub const BUILD_NAME: &str = "OpenLEAudio 7";
 
 mod persistence;
 
@@ -29,6 +29,7 @@ pub mod bonding;
 pub mod privacy;
 pub mod controller;
 pub mod environment;
+pub mod eq;
 pub mod google;
 pub mod hci;
 pub mod l2cap;

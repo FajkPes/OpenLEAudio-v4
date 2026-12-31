@@ -214,11 +214,128 @@ impl AudioDevice {
     }
 }
 
+#[cfg(test)]
+fn next_dither_u32(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+#[cfg(test)]
+fn dither_f32_to_i16(sample: f32, state: &mut u32) -> i16 {
+    if sample == 0.0 {
+        return 0;
+    }
+    let r1 = (next_dither_u32(state) as f32 / u32::MAX as f32) - 0.5;
+    let r2 = (next_dither_u32(state) as f32 / u32::MAX as f32) - 0.5;
+    let scaled = sample.clamp(-1.0, 1.0) * i16::MAX as f32 + (r1 + r2);
+    scaled.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+}
+
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+}
+
+/// Pull a continuous interleaved stream using 4-tap Catmull-Rom cubic
+/// interpolation with 1 frame of history and 2 frames of lookahead. Equal rates
+/// bypass interpolation bit-identically.
+fn pull_resampled_cubic(
+    pending: &mut VecDeque<i16>,
+    history: &mut Vec<i16>,
+    phase: &mut u64,
+    source_rate: u32,
+    output_rate: u32,
+    channels: usize,
+    output_frames: usize,
+) -> Option<Vec<i16>> {
+    if output_rate == 0 || source_rate == 0 || channels == 0 {
+        return None;
+    }
+    if output_frames == 0 {
+        return Some(Vec::new());
+    }
+    let denominator = output_rate as u64;
+    let end = *phase + output_frames as u64 * source_rate as u64;
+    let consumed = (end / denominator) as usize;
+    let last = *phase + (output_frames - 1) as u64 * source_rate as u64;
+    let last_left = (last / denominator) as usize;
+    let has_frac = last % denominator != 0;
+    let required = if source_rate == output_rate && *phase == 0 {
+        output_frames
+    } else {
+        consumed.max(last_left + if has_frac { 3 } else { 1 })
+    };
+    if pending.len() / channels < required {
+        return None;
+    }
+    if source_rate == output_rate && *phase == 0 {
+        let out: Vec<i16> = pending.drain(..output_frames * channels).collect();
+        if out.len() >= channels {
+            history.clear();
+            history.extend_from_slice(&out[out.len() - channels..]);
+        }
+        return Some(out);
+    }
+
+    let mut output = Vec::with_capacity(output_frames * channels);
+    let sample_at = |idx: isize, ch: usize| -> f32 {
+        if idx < 0 {
+            if history.len() == channels {
+                history[ch] as f32
+            } else {
+                pending[ch] as f32
+            }
+        } else {
+            pending[idx as usize * channels + ch] as f32
+        }
+    };
+
+    for frame in 0..output_frames {
+        let position = *phase + frame as u64 * source_rate as u64;
+        let left = (position / denominator) as isize;
+        let fraction = (position % denominator) as f32 / denominator as f32;
+        for channel in 0..channels {
+            let value = if fraction == 0.0 {
+                pending[left as usize * channels + channel]
+            } else {
+                let y0 = sample_at(left - 1, channel);
+                let y1 = sample_at(left, channel);
+                let y2 = sample_at(left + 1, channel);
+                let y3 = sample_at(left + 2, channel);
+                catmull_rom(y0, y1, y2, y3, fraction)
+                    .round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+            };
+            output.push(value);
+        }
+    }
+
+    if consumed > 0 {
+        let last_consumed_start = (consumed - 1) * channels;
+        history.clear();
+        for ch in 0..channels {
+            history.push(pending[last_consumed_start + ch]);
+        }
+        pending.drain(..consumed * channels);
+    }
+    *phase = end % denominator;
+    Some(output)
+}
+
 /// Pull a continuous interleaved stream using an exact rational source position.
 /// Linear interpolation uses one source frame of look-ahead, per channel.
 /// An underrun leaves both the queue and phase untouched. Equal rates bypass
 /// interpolation, preserving the original samples and channel order exactly.
 /// This is not an anti-aliasing filter; matching the cable rate is preferable.
+#[cfg(test)]
 fn pull_resampled(
     pending: &mut VecDeque<i16>, phase: &mut u64, source_rate: u32,
     output_rate: u32, channels: usize, output_frames: usize,
@@ -533,6 +650,7 @@ pub struct AudioCapture {
     float_samples: bool,
     /// Samples read from the device but not yet consumed by the encoder.
     pending: VecDeque<i16>,
+    resample_history: Vec<i16>,
     resample_phase: u64,
     resample_output_rate: u32,
 }
@@ -629,6 +747,7 @@ impl AudioCapture {
                 bits_per_sample,
                 float_samples,
                 pending: VecDeque::with_capacity(8192),
+                resample_history: Vec::new(),
                 resample_phase: 0,
                 resample_output_rate: expected_rate.unwrap_or(sample_rate),
             })
@@ -695,6 +814,7 @@ impl AudioCapture {
                 const DATA_DISCONTINUITY: u32 = 0x1;
                 if flags & DATA_DISCONTINUITY != 0 {
                     self.pending.clear();
+                    self.resample_history.clear();
                     self.resample_phase = 0;
                 }
 
@@ -707,9 +827,11 @@ impl AudioCapture {
                     match (self.float_samples, self.bits_per_sample) {
                         (true, 32) => {
                             let samples = slice::from_raw_parts(data as *const f32, sample_count);
-                            self.pending.extend(samples.iter().map(|&s| {
-                                (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-                            }));
+                            self.pending.extend(
+                                samples
+                                    .iter()
+                                    .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
+                            );
                         }
                         (false, 16) => {
                             let samples = slice::from_raw_parts(data as *const i16, sample_count);
@@ -774,18 +896,27 @@ impl AudioCapture {
     fn next_resampled_frame(&mut self, frames: usize, rate: u32) -> Result<Option<Vec<i16>>> {
         if self.resample_output_rate != rate {
             self.resample_phase = 0;
+            self.resample_history.clear();
             self.resample_output_rate = rate;
         }
         // Drain on every cadence, including while software still has samples.
         // Otherwise the WASAPI ring can overrun behind a nonempty local queue.
         self.drain_device()?;
         let keep = (self.sample_rate as usize * 60 / 1000).max(
-            (frames as u64 * self.sample_rate as u64 / rate.max(1) as u64) as usize + 2);
+            (frames as u64 * self.sample_rate as u64 / rate.max(1) as u64) as usize + 4);
         if trim_capture_backlog(&mut self.pending, self.channels as usize, keep) > 0 {
             self.resample_phase = 0;
+            self.resample_history.clear();
         }
-        Ok(pull_resampled(&mut self.pending, &mut self.resample_phase,
-            self.sample_rate, rate, self.channels as usize, frames))
+        Ok(pull_resampled_cubic(
+            &mut self.pending,
+            &mut self.resample_history,
+            &mut self.resample_phase,
+            self.sample_rate,
+            rate,
+            self.channels as usize,
+            frames,
+        ))
     }
 
     /// Returns one mono monitoring frame at `output_rate`. All input channels
@@ -1422,5 +1553,56 @@ mod backlog_regressions {
         let mut samples = VecDeque::from(vec![1, 2, 3, 4]);
         assert_eq!(trim_capture_backlog(&mut samples, 2, 20), 0);
         assert_eq!(samples.len(), 4);
+    }
+
+    #[test]
+    fn cubic_resampling_is_continuous_across_block_boundaries() {
+        for (input_rate, output_rate) in [(44100, 48000), (48000, 44100), (48000, 16000)] {
+            let mut source: VecDeque<i16> = (0..20000)
+                .flat_map(|i| {
+                    let value = ((i as f32 * 0.037).sin() * 20000.0) as i16;
+                    [value, -value]
+                })
+                .collect();
+            let mut blocks = source.clone();
+            let mut h1 = Vec::new();
+            let expected = pull_resampled_cubic(
+                &mut source,
+                &mut h1,
+                &mut 0,
+                input_rate,
+                output_rate,
+                2,
+                1440,
+            )
+            .unwrap();
+            let mut phase = 0;
+            let mut h2 = Vec::new();
+            let mut actual = Vec::new();
+            for size in [137, 223, 360, 719, 1] {
+                actual.extend(
+                    pull_resampled_cubic(
+                        &mut blocks,
+                        &mut h2,
+                        &mut phase,
+                        input_rate,
+                        output_rate,
+                        2,
+                        size,
+                    )
+                    .unwrap(),
+                );
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(source, blocks);
+        }
+    }
+
+    #[test]
+    fn dither_preserves_digital_zero_and_bounds() {
+        let mut state = 0x1234_5678;
+        assert_eq!(dither_f32_to_i16(0.0, &mut state), 0);
+        assert_eq!(dither_f32_to_i16(1.0, &mut state), i16::MAX);
+        assert_eq!(dither_f32_to_i16(-1.0, &mut state), -i16::MAX);
     }
 }

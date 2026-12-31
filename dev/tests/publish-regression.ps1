@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\build'))
 $root = Join-Path $buildRoot ('publish-test-' + [Guid]::NewGuid().ToString('N'))
 $publisher = Join-Path $PSScriptRoot '..\scripts\publish-stage.ps1'
-$required = @('OpenLEAudio4.exe', 'OpenLEAudio4.dll', 'OpenLEAudio4.Client.exe',
-    'OpenLEAudio4.pri', 'OpenLEAudio4.deps.json', 'OpenLEAudio4.runtimeconfig.json')
+$required = @('OpenLEAudio5.exe', 'OpenLEAudio5.dll', 'OpenLEAudio5.Client.exe',
+    'OpenLEAudio5.pri', 'OpenLEAudio5.deps.json', 'OpenLEAudio5.runtimeconfig.json')
 function MakePackage([string]$folder, [string]$content) {
     New-Item -ItemType Directory -Path $folder -Force | Out-Null
     foreach ($name in $required) { [IO.File]::WriteAllText((Join-Path $folder $name), $content) }
@@ -11,7 +11,7 @@ function MakePackage([string]$folder, [string]$content) {
 function Check([bool]$ok, [string]$message) { if (-not $ok) { throw $message } }
 try {
     $stage = Join-Path $root '.publish-staging'
-    $target = Join-Path $root 'OpenLEAudio4'
+    $target = Join-Path $root 'OpenLEAudio5'
     MakePackage $target 'old'
     MakePackage $stage 'new'
     & $publisher -ReleaseRoot $root
@@ -34,7 +34,7 @@ try {
     } finally { $held.Dispose() }
     Write-Host 'PASS: locked package stays complete and candidate remains available'
 
-    Remove-Item -LiteralPath (Join-Path $stage 'OpenLEAudio4.pri')
+    Remove-Item -LiteralPath (Join-Path $stage 'OpenLEAudio5.pri')
     $refused = $false
     try { & $publisher -ReleaseRoot $root } catch { $refused = $true }
     Check $refused 'Incomplete stages must be refused.'

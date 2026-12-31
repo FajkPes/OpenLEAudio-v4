@@ -218,6 +218,79 @@ impl OutputLimiter {
         }
     }
 
+    #[inline]
+    pub fn stereo_limit_params(&self, balance: f32) -> (f32, f32, f32, f32, f32) {
+        let balance = balance.clamp(-1.0, 1.0);
+        let left_gain = self.gain * if balance > 0.0 { 1.0 - balance } else { 1.0 };
+        let right_gain = self.gain * if balance < 0.0 { 1.0 + balance } else { 1.0 };
+        let ceiling = self.peak_ceiling as f32;
+        let knee = ceiling * 0.97;
+        let headroom = (ceiling - knee).max(1.0);
+        (left_gain, right_gain, ceiling, knee, headroom)
+    }
+
+    #[inline(always)]
+    pub fn limit_pair_f32(left: f32, right: f32, params: (f32, f32, f32, f32, f32)) -> (i16, i16) {
+        let (left_gain, right_gain, ceiling, knee, headroom) = params;
+        (
+            Self::soft_limit_sample(left * left_gain, ceiling, knee, headroom),
+            Self::soft_limit_sample(right * right_gain, ceiling, knee, headroom),
+        )
+    }
+
+    #[inline]
+    fn soft_limit_sample(value: f32, ceiling: f32, knee: f32, headroom: f32) -> i16 {
+        let abs = value.abs();
+        let shaped = if abs <= knee {
+            value
+        } else {
+            let over = (abs - knee) / headroom;
+            value.signum() * (knee + headroom * over.tanh())
+        };
+        shaped.round().clamp(-ceiling, ceiling) as i16
+    }
+
+    /// Applies gain, stereo balance, and a soft-knee limiter in one `f32` pass.
+    ///
+    /// When neither channel boosts above unity (`left_gain <= 1.0 && right_gain <= 1.0`)
+    /// and ceiling is full scale, bypasses `tanh` soft-knee compression completely so
+    /// stereo balance adjustments remain 100% linear and transparent on loud music peaks.
+    pub fn apply_soft_stereo(&self, samples: &mut [i16], balance: f32) {
+        let balance = balance.clamp(-1.0, 1.0);
+        if self.gain == 1.0 && self.peak_ceiling == i16::MAX && balance.abs() < 0.001 {
+            return;
+        }
+
+        let params = self.stereo_limit_params(balance);
+        let (left_gain, right_gain, ceiling, _, _) = params;
+        if left_gain <= 1.0 && right_gain <= 1.0 && self.peak_ceiling == i16::MAX {
+            for pair in samples.chunks_exact_mut(2) {
+                pair[0] = (pair[0] as f32 * left_gain).round().clamp(-ceiling, ceiling) as i16;
+                pair[1] = (pair[1] as f32 * right_gain).round().clamp(-ceiling, ceiling) as i16;
+            }
+            return;
+        }
+
+        for pair in samples.chunks_exact_mut(2) {
+            let (l, r) = Self::limit_pair_f32(pair[0] as f32, pair[1] as f32, params);
+            pair[0] = l;
+            pair[1] = r;
+        }
+    }
+
+    /// Applies gain, balance, and soft-knee limiting from float PCM back into `i16`.
+    ///
+    /// Preserves float headroom created by upstream DSP such as equalizer boost
+    /// until the soft-knee limiter shapes peaks smoothly without hard-clipping.
+    pub fn apply_soft_stereo_f32(&self, src_lr: &[f32], dst_lr: &mut [i16], balance: f32) {
+        let params = self.stereo_limit_params(balance);
+        for (src, dst) in src_lr.chunks_exact(2).zip(dst_lr.chunks_exact_mut(2)) {
+            let (l, r) = Self::limit_pair_f32(src[0], src[1], params);
+            dst[0] = l;
+            dst[1] = r;
+        }
+    }
+
     /// Rejects a frame that looks like decoder garbage rather than audio.
     ///
     /// Full-scale white noise is what a corrupted stream sounds like, and it is
@@ -541,6 +614,17 @@ mod audit_regression_tests {
     fn noise_in_one_ear_is_still_rejected() {
         let stereo: Vec<i16> = (0..480).flat_map(|i| [0, if i % 2 == 0 { 32767 } else { -32767 }]).collect();
         assert!(OutputLimiter::transparent().screen_interleaved(&stereo, 2).is_err());
+    }
+
+    #[test]
+    fn soft_stereo_limiter_compresses_peaks_smoothly_and_preserves_order() {
+        let limiter = OutputLimiter::with_gain(2.0);
+        let mut samples = vec![5_000, -5_000, 16_000, -16_000, 20_000, -20_000];
+        limiter.apply_soft_stereo(&mut samples, 0.0);
+        assert_eq!(samples[0], 10_000);
+        assert_eq!(samples[1], -10_000);
+        assert!(samples[2] < samples[4], "soft knee must preserve peak ordering: {samples:?}");
+        assert!(samples[4] <= i16::MAX && samples[5] >= -i16::MAX);
     }
 
 }

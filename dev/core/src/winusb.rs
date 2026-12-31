@@ -282,7 +282,7 @@ pub struct WinUsbInterface {
     borrowed_device: HANDLE,
     handle: WINUSB_INTERFACE_HANDLE,
     interface_number: u8,
-    writer: Mutex<Option<Operation>>,
+    writer: Mutex<Vec<Operation>>,
 }
 
 // WinUSB handles are safe to use from several threads as long as each pipe has
@@ -343,7 +343,7 @@ impl WinUsbInterface {
             borrowed_device: device,
             handle,
             interface_number,
-            writer: Mutex::new(None),
+            writer: Mutex::new(Vec::new()),
         })
     }
 
@@ -483,7 +483,7 @@ impl WinUsbInterface {
             borrowed_device: self.borrowed_device,
             handle,
             interface_number: self.interface_number + index + 1,
-            writer: Mutex::new(None),
+            writer: Mutex::new(Vec::new()),
         })
     }
 
@@ -595,38 +595,82 @@ impl WinUsbInterface {
 
     /// Writes to an OUT pipe, blocking until the transfer completes.
     pub fn write_pipe(&self, pipe: u8, data: &[u8]) -> Result<()> {
-        let mut writer = self.writer.lock().map_err(|_| WinUsbError::WriterPoisoned)?;
-        if writer.is_none() { *writer = Some(Operation::new()?); }
-        let operation = writer.as_mut().unwrap();
-        operation.reset()?;
-        let mut written = 0u32;
+        self.write_pipe_batch(pipe, &[data])
+    }
 
-        let started = unsafe {
-            WinUsb_WritePipe(
-                self.handle,
-                pipe,
-                data,
-                Some(&mut written),
-                Some(operation.as_mut()),
-            )
-        };
+    /// Submits one or more OUT pipe transfers back-to-back before waiting for
+    /// their overlapped completions, minimizing USB scheduling jitter between
+    /// stereo left/right ISO packets.
+    pub fn write_pipe_batch(&self, pipe: u8, packets: &[&[u8]]) -> Result<()> {
+        if packets.is_empty() {
+            return Ok(());
+        }
+        const ERROR_IO_PENDING: u32 = 997;
+        let mut ops = self.writer.lock().map_err(|_| WinUsbError::WriterPoisoned)?;
+        while ops.len() < packets.len() {
+            ops.push(Operation::new()?);
+        }
 
-        if started.is_err() {
-            const ERROR_IO_PENDING: u32 = 997;
-            let code = last_error();
-            if code != ERROR_IO_PENDING {
-                return Err(WinUsbError::Pipe { pipe, code });
+        let mut pending = vec![false; packets.len()];
+        let mut sync_written = vec![0u32; packets.len()];
+        let mut first_err: Option<WinUsbError> = None;
+
+        for (i, data) in packets.iter().enumerate() {
+            if let Err(e) = ops[i].reset() {
+                first_err = Some(e);
+                break;
             }
-
-            let finished = unsafe {
-                GetOverlappedResult(self.device_handle(), operation.as_ref(), &mut written, true)
+            let started = unsafe {
+                WinUsb_WritePipe(
+                    self.handle,
+                    pipe,
+                    *data,
+                    Some(&mut sync_written[i]),
+                    Some(ops[i].as_mut()),
+                )
             };
-            if finished.is_err() {
-                return Err(WinUsbError::Pipe { pipe, code: last_error() });
+            if started.is_err() {
+                let code = last_error();
+                if code == ERROR_IO_PENDING {
+                    pending[i] = true;
+                } else {
+                    first_err = Some(WinUsbError::Pipe { pipe, code });
+                    break;
+                }
             }
         }
 
-        check_write_length(pipe, written as usize, data.len())
+        // Always collect every pending overlapped operation before returning so
+        // WinUSB never retains a pointer to our OVERLAPPED or slice buffers.
+        for (i, data) in packets.iter().enumerate() {
+            let mut written = sync_written[i];
+            if pending[i] {
+                let finished = unsafe {
+                    GetOverlappedResult(self.device_handle(), ops[i].as_ref(), &mut written, true)
+                };
+                if finished.is_err() {
+                    if first_err.is_none() {
+                        first_err = Some(WinUsbError::Pipe {
+                            pipe,
+                            code: last_error(),
+                        });
+                    }
+                    continue;
+                }
+            } else if i >= pending.len() || (first_err.is_some() && sync_written[i] == 0) {
+                continue;
+            }
+            if first_err.is_none() {
+                if let Err(e) = check_write_length(pipe, written as usize, data.len()) {
+                    first_err = Some(e);
+                }
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// WinUSB cancels the submitted transfer at the deadline. The overlapped

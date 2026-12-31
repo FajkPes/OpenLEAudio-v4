@@ -212,6 +212,22 @@ impl StreamPlan {
         )
     }
 
+    /// Long-range 1M media plan: prefers `48_2` (100 B) for shorter RF packets
+    /// and better 1M retry/airtime margin while keeping full 48 kHz / 10 ms LC3.
+    pub fn build_google_range(
+        capabilities: &AudioCapabilities,
+        prefer_single_cis: bool,
+        preferred: Option<&crate::bap::ase::PreferredQos>,
+    ) -> Result<Self, PlanError> {
+        Self::build_google_scenario(
+            capabilities,
+            prefer_single_cis,
+            preferred,
+            crate::google::RANGE_MEDIA_ORDER,
+            crate::bap::ascs::CONTEXT_MEDIA,
+        )
+    }
+
     /// Android's gaming scenario uses its own ordered codec list and announces
     /// the Game context to the headset. Keeping those together prevents a
     /// low-latency codec from being advertised as an ordinary music stream.
@@ -264,6 +280,17 @@ impl StreamPlan {
             capabilities,
             prefer_single_cis,
             crate::google::MEDIA_ORDER,
+        )
+    }
+
+    pub fn google_range_choice(
+        capabilities: &AudioCapabilities,
+        prefer_single_cis: bool,
+    ) -> Option<crate::google::Chosen> {
+        Self::google_scenario_choice(
+            capabilities,
+            prefer_single_cis,
+            crate::google::RANGE_MEDIA_ORDER,
         )
     }
 
@@ -480,7 +507,7 @@ impl StreamPlan {
         let qos = QosConfiguration {
             sdu_interval_us: codec.frame_duration.microseconds(),
             framing: 0,
-            phy: 0x02,
+            phy: self.qos.phy,
             max_sdu: codec.sdu_size(),
             retransmission_number: 2,
             max_transport_latency_ms: 75,
@@ -590,8 +617,27 @@ impl StreamPlan {
         operations
     }
 
+    /// Number of isochronous channels required by this stream plan.
+    pub fn cis_count(&self) -> usize {
+        self.ase_ids
+            .len()
+            .max(usize::from(self.microphone.is_some()))
+            .max(1)
+    }
+
     /// The HCI command that creates the isochronous group for this plan.
+    ///
+    /// Uses sequential packing by default (matching Windows BthPort and giving
+    /// single-radio headsets cleaner RF coherence per ear). The session layer
+    /// falls back to interleaved packing if a controller rejects sequential.
     pub fn cig_command(&self) -> Vec<u8> {
+        self.cig_command_with_packing(hci::PACKING_SEQUENTIAL)
+    }
+
+    /// Builds `LE Set CIG Parameters` with an explicit packing mode so the
+    /// session layer can fall back to sequential packing if a controller rejects
+    /// interleaved packing.
+    pub fn cig_command_with_packing(&self, packing: u8) -> Vec<u8> {
         let per_cis_sdu = match self.topology {
             Topology::SingleCis => self.codec.sdu_size(),
             // With one channel per CIS, each carries a single channel's frames.
@@ -602,11 +648,7 @@ impl StreamPlan {
         // normally the same, but mono mode keeps the one-channel-per-stream
         // codec and asks for a single stream - and a CIG that reserves a channel
         // nobody configured is a channel that can only fail to come up.
-        let cis_count = self
-            .ase_ids
-            .len()
-            .max(usize::from(self.microphone.is_some()))
-            .max(1);
+        let cis_count = self.cis_count();
         let cis: Vec<CisParams> = (0..cis_count)
             .map(|index| CisParams {
                 cis_id: index as u8,
@@ -638,6 +680,10 @@ impl StreamPlan {
             })
             .collect();
 
+        // Pass the exact negotiated max_transport_latency_ms (e.g. 95 ms on
+        // Range / 1M) straight to LE_Set_CIG_Parameters, matching 4.0.2 so the
+        // controller gets the full ~80 ms retransmission window instead of
+        // being capped at 35-40 ms.
         hci::le_set_cig_parameters(
             self.cig_id,
             self.qos.sdu_interval_us,
@@ -651,7 +697,7 @@ impl StreamPlan {
                 .as_ref()
                 .map(|microphone| microphone.qos.max_transport_latency_ms)
                 .unwrap_or(self.qos.max_transport_latency_ms),
-            hci::PACKING_SEQUENTIAL,
+            packing,
             &cis,
         )
     }
@@ -813,6 +859,21 @@ impl AudioEncoder {
         cis_handles: &[u16],
         swap: bool,
     ) -> Result<Vec<Vec<u8>>, EncodeError> {
+        self.stereo_packets_selective(interleaved, cis_handles, swap, &[true, true])
+            .map(|(_, packets)| packets)
+    }
+
+    /// Encodes both stereo channels (keeping liblc3's MDCT state continuous on
+    /// both ears) and wraps HCI ISO packets for the channels selected by
+    /// `active_mask`. Used by the real-time dual-CIS controller FIFO equalizer
+    /// to correct any 1-frame L/R controller queue depth slip in <80 ms.
+    pub fn stereo_packets_selective(
+        &mut self,
+        interleaved: &[i16],
+        cis_handles: &[u16],
+        swap: bool,
+        active_mask: &[bool],
+    ) -> Result<(Vec<u16>, Vec<Vec<u8>>), EncodeError> {
         let (mut left, mut right) = crate::audio::AudioCapture::deinterleave(interleaved);
 
         // Which earpiece a stream comes out of is the device's decision, and it
@@ -832,9 +893,16 @@ impl AudioEncoder {
                 .collect();
 
             let payload = self.encode_channel(0, &mono)?;
-            return Ok(vec![self.wrap_iso_packet(cis_handles[0], &payload)]);
+            if active_mask.first().copied().unwrap_or(true) {
+                return Ok((
+                    vec![cis_handles[0]],
+                    vec![self.wrap_iso_packet(cis_handles[0], &payload)],
+                ));
+            }
+            return Ok((Vec::new(), Vec::new()));
         }
 
+        let mut handles = Vec::with_capacity(cis_handles.len());
         let mut packets = Vec::with_capacity(cis_handles.len());
 
         for (channel, source) in [(0usize, &left), (1usize, &right)] {
@@ -842,10 +910,13 @@ impl AudioEncoder {
                 continue;
             };
             let payload = self.encode_channel(channel, source)?;
-            packets.push(self.wrap_iso_packet(handle, &payload));
+            if active_mask.get(channel).copied().unwrap_or(true) {
+                handles.push(handle);
+                packets.push(self.wrap_iso_packet(handle, &payload));
+            }
         }
 
-        Ok(packets)
+        Ok((handles, packets))
     }
 
     /// Encodes an interleaved stereo frame into the payload for one SDU.
@@ -1122,6 +1193,10 @@ mod tests {
         let stereo = StreamPlan::build(&synthetic_capabilities(false, 2), Preset::WindowsDefault, false)
             .unwrap();
         assert_eq!(stereo.cig_command()[PACKING], ascs_packing::SEQUENTIAL);
+        assert_eq!(
+            stereo.cig_command_with_packing(ascs_packing::INTERLEAVED)[PACKING],
+            ascs_packing::INTERLEAVED
+        );
 
         let mono = stereo.into_mono();
         assert_eq!(mono.cig_command()[PACKING], ascs_packing::SEQUENTIAL);
@@ -1130,6 +1205,7 @@ mod tests {
     /// Local aliases, so the test reads as the specification does.
     mod ascs_packing {
         pub const SEQUENTIAL: u8 = crate::hci::PACKING_SEQUENTIAL;
+        pub const INTERLEAVED: u8 = crate::hci::PACKING_INTERLEAVED;
     }
 
     #[test]
@@ -1591,5 +1667,52 @@ mod scheduling_regressions {
         encoder.skip_intervals(&[23,24], 3);
         assert_eq!(encoder.sequence_number(23),3);
         assert_eq!(encoder.sequence_number(24),3);
+    }
+
+    #[test]
+    fn dual_cis_cig_uses_sequential_packing_by_default_with_interleaved_fallback() {
+        let dual = StreamPlan::build(&super::synthetic_capabilities(false, 2), Preset::WindowsDefault, false).unwrap();
+        // Packing byte sits at HCI header (3) + CIG_ID (1) + SDU_Interval_C_to_P (3) + SDU_Interval_P_to_C (3) + SCA (1) = offset 11.
+        assert_eq!(dual.cig_command()[11], hci::PACKING_SEQUENTIAL);
+        assert_eq!(dual.cig_command_with_packing(hci::PACKING_INTERLEAVED)[11], hci::PACKING_INTERLEAVED);
+
+        let single = StreamPlan::build(&super::synthetic_capabilities(true, 1), Preset::WindowsDefault, true).unwrap();
+        assert_eq!(single.cig_command()[11], hci::PACKING_SEQUENTIAL);
+    }
+
+    #[test]
+    fn dual_cis_1m_10ms_preserves_full_402_transport_latency_ceiling_for_max_range() {
+        let caps = super::synthetic_capabilities(false, 2);
+        let mut plan = StreamPlan::build_google(&caps, false, None).unwrap();
+        plan.qos.phy = 0x01;
+        plan.qos.max_transport_latency_ms = 95;
+
+        // Config QoS sent to the headset carries the 95 ms ceiling.
+        let qos_pdu = &plan.qos_and_enable_writes()[0];
+        assert_eq!(u16::from_le_bytes([qos_pdu[13], qos_pdu[14]]), 95);
+
+        // LE_Set_CIG_Parameters sent to the controller also carries the exact
+        // 95 ms ceiling (matching 4.0.2's full ~80 ms fade survival window).
+        let cig = plan.cig_command();
+        assert_eq!(u16::from_le_bytes([cig[13], cig[14]]), 95);
+
+        // Selective stereo encoding advances only the active channel's HCI sequence
+        // number while keeping both LC3 encoder states continuous.
+        let mut encoder = AudioEncoder::stereo_pair(plan.codec);
+        let frame = vec![1200i16; encoder.samples_per_frame() * 2];
+        let handles = [0x0017u16, 0x0018];
+
+        let (h0, p0) = encoder.stereo_packets_selective(&frame, &handles, false, &[true, true]).unwrap();
+        assert_eq!(h0, vec![0x0017, 0x0018]);
+        assert_eq!(p0.len(), 2);
+        assert_eq!(encoder.sequence_number(0x0017), 1);
+        assert_eq!(encoder.sequence_number(0x0018), 1);
+
+        // Equalize right-ear deeper FIFO by sending only left ear on the next frame.
+        let (h1, p1) = encoder.stereo_packets_selective(&frame, &handles, false, &[true, false]).unwrap();
+        assert_eq!(h1, vec![0x0017]);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(encoder.sequence_number(0x0017), 2);
+        assert_eq!(encoder.sequence_number(0x0018), 1);
     }
 }

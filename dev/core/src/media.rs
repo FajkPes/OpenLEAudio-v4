@@ -120,9 +120,23 @@ impl Server {
             self.notify(uuid, value);
         }
     }
+    fn value_silent(&mut self, uuid: u16, value: Vec<u8>) {
+        let a = self.attributes.iter_mut().find(|a| a.uuid == uuid).unwrap();
+        a.value = value;
+    }
     pub fn update(&mut self, snapshot: Snapshot) {
         let changed =
             self.snapshot.title != snapshot.title || self.snapshot.player != snapshot.player;
+        let state_changed = self.snapshot.state != snapshot.state;
+        // Normal 1-second playback progression must NOT spam ATT notifications
+        // over BLE ACL every second (wastes airtime and can saturate ACL buffers
+        // at long range). Notify Track Position only on track change, state
+        // change, or an explicit seek/discontinuity.
+        let pos_delta = snapshot.position.saturating_sub(self.snapshot.position);
+        let normal_tick = !changed
+            && !state_changed
+            && snapshot.state == 1
+            && (0..=250).contains(&pos_delta);
         self.value(
             0x2B93,
             snapshot
@@ -144,7 +158,11 @@ impl Server {
                 .collect(),
         );
         self.value(0x2B98, snapshot.duration.to_le_bytes().to_vec());
-        self.value(0x2B99, snapshot.position.to_le_bytes().to_vec());
+        if normal_tick {
+            self.value_silent(0x2B99, snapshot.position.to_le_bytes().to_vec());
+        } else {
+            self.value(0x2B99, snapshot.position.to_le_bytes().to_vec());
+        }
         self.value(0x2BA3, vec![snapshot.state.min(3)]);
         self.value(
             0x2BA5,
@@ -456,6 +474,16 @@ pub fn serve(
     pdu: Option<&[u8]>,
     mtu: usize,
 ) -> Result<bool, crate::transport::TransportError> {
+    serve_with_notifications(transport, handle, pdu, mtu, true)
+}
+
+pub fn serve_with_notifications(
+    transport: &crate::transport::UsbTransport,
+    handle: u16,
+    pdu: Option<&[u8]>,
+    mtu: usize,
+    send_notifications: bool,
+) -> Result<bool, crate::transport::TransportError> {
     let (handled, mut packets) = if let Ok(mut s) = server().lock() {
         let response = pdu.and_then(|p| s.request(p, mtu));
         let handled = response.is_some();
@@ -465,7 +493,9 @@ pub fn serve(
                 packets.push(p);
             }
         }
-        packets.extend(s.notifications(mtu));
+        if send_notifications {
+            packets.extend(s.notifications(mtu));
+        }
         (handled, packets)
     } else {
         (false, vec![])
@@ -507,6 +537,43 @@ mod tests {
         assert_eq!(c.opcode, 2);
         s.finish(c.id, true);
         assert_eq!(s.notifications(23)[0], vec![0x1b, h as u8, 0, 2, 1]);
+    }
+    #[test]
+    fn normal_playback_position_ticks_do_not_spam_acl_notifications() {
+        let mut s = Server::default();
+        s.encrypted = true;
+        let pos_h = s.handle(0x2B99);
+        // Subscribe to Track Position notifications
+        s.request(&[0x12, (pos_h + 1) as u8, 0, 1, 0], 23);
+        s.update(Snapshot {
+            player: "Spotify".into(),
+            title: "Song A".into(),
+            state: 1,
+            duration: 18000,
+            position: 1000,
+            supported: 3,
+        });
+        let _ = s.notifications(23); // drain initial track-start notifications
+        // 1-second normal progression (+100 centiseconds) must NOT emit ACL traffic
+        s.update(Snapshot {
+            player: "Spotify".into(),
+            title: "Song A".into(),
+            state: 1,
+            duration: 18000,
+            position: 1100,
+            supported: 3,
+        });
+        assert!(s.notifications(23).is_empty(), "normal 1s tick must not spam ATT notifications");
+        // Explicit seek (+3000 centiseconds) SHOULD emit a Track Position notification
+        s.update(Snapshot {
+            player: "Spotify".into(),
+            title: "Song A".into(),
+            state: 1,
+            duration: 18000,
+            position: 4100,
+            supported: 3,
+        });
+        assert!(!s.notifications(23).is_empty(), "explicit seek must still notify");
     }
     #[test]
     fn disconnect_never_queues_pause_and_cancels_old_results() {

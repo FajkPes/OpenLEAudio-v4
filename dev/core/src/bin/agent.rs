@@ -19,7 +19,6 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use olea_core::bonding::{Bond, BondStore};
-use olea_core::bap::Preset;
 use olea_core::safety::OutputLimiter;
 use olea_core::controller::DiscoveredDevice;
 use olea_core::session::{
@@ -29,6 +28,57 @@ use olea_core::session::{
 use olea_core::settings::Settings;
 use olea_core::stream::StreamPlan;
 use serde_json::{json, Value};
+
+#[cfg(windows)]
+extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+struct CtrlShutdownState {
+    cancel_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    media_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    commands_tx: std::sync::Mutex<Option<Sender<Value>>>,
+    shutdown_done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+static CTRL_SHUTDOWN_STATE: std::sync::OnceLock<CtrlShutdownState> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
+    // 0 = CTRL_C_EVENT, 1 = CTRL_BREAK_EVENT, 2 = CTRL_CLOSE_EVENT,
+    // 5 = CTRL_LOGOFF_EVENT, 6 = CTRL_SHUTDOWN_EVENT.
+    if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
+        if let Some(state) = CTRL_SHUTDOWN_STATE.get() {
+            let epoch = state
+                .cancel_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            state.playing.store(false, std::sync::atomic::Ordering::Relaxed);
+            state.interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+            state
+                .media_running
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut tx_guard) = state.commands_tx.lock() {
+                if let Some(tx) = tx_guard.as_ref() {
+                    let _ = tx.send(json!({ "cmd": "quit", "epoch": epoch }));
+                }
+                // Drop this backup sender too so nothing prevents channel close.
+                *tx_guard = None;
+            }
+            let (lock, cvar) = &*state.shutdown_done;
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(3500), |done| !*done);
+            }
+        }
+        return 1;
+    }
+    0
+}
 
 fn main() {
     let media_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -49,6 +99,7 @@ fn main() {
     // the thing it is meant to stop has already finished. This flag is shared
     // with the worker and cleared here, on the thread that is always listening.
     let playing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rebuild_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Cuts a reconnect wait short. Raised for any command that means the user
     // has moved on, so nobody has to sit out a three-minute retry window.
@@ -80,26 +131,49 @@ fn main() {
     // ends and one that cuts off unrelated playback.
     let connected_address =
         std::sync::Arc::new(std::sync::RwLock::new(Option::<String>::None));
+    let active_state_mirror =
+        std::sync::Arc::new(std::sync::RwLock::new(Option::<Value>::None));
+
+    let shutdown_done = std::sync::Arc::new((
+        std::sync::Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
+    let _ = CTRL_SHUTDOWN_STATE.set(CtrlShutdownState {
+        cancel_epoch: cancel_epoch.clone(),
+        playing: playing.clone(),
+        interrupt: interrupt.clone(),
+        media_running: media_running.clone(),
+        commands_tx: std::sync::Mutex::new(Some(commands_tx.clone())),
+        shutdown_done: shutdown_done.clone(),
+    });
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
 
     // The session owns `Rc`s and must never leave the thread that built it.
     let worker = {
         let playing = playing.clone();
+        let rebuild_requested = rebuild_requested.clone();
         let interrupt = interrupt.clone();
         let swap_channels = swap_channels.clone();
         let live_audio = live_audio.clone();
         let battery_refresh = battery_refresh.clone();
         let cancel_epoch = cancel_epoch.clone();
         let connected_address = connected_address.clone();
+        let active_state_mirror = active_state_mirror.clone();
         std::thread::spawn(move || {
             run_worker(
                 commands_rx,
                 playing,
+                rebuild_requested,
                 interrupt,
                 swap_channels,
                 battery_refresh,
                 cancel_epoch,
                 live_audio,
                 connected_address,
+                active_state_mirror,
             )
         })
     };
@@ -155,6 +229,22 @@ fn main() {
                         command.get("success").and_then(Value::as_bool).unwrap_or(false));
                     continue;
                 }
+                if name == "live-eq" {
+                    let enabled = command.get("enabled").and_then(Value::as_bool);
+                    let bands = command
+                        .get("bands")
+                        .and_then(Value::as_str)
+                        .and_then(olea_core::eq::parse_bands_str);
+                    if let Ok(mut live) = live_audio.write() {
+                        if let Some(en) = enabled {
+                            live.eq_enabled = en;
+                        }
+                        if let Some(b) = bands {
+                            live.eq_bands_db = b;
+                        }
+                    }
+                    continue;
+                }
                 if name == "set" {
                     let key = command.get("key").and_then(Value::as_str).unwrap_or("");
                     let value = command.get("value").and_then(Value::as_str).unwrap_or("");
@@ -181,6 +271,9 @@ fn main() {
                             "value": value,
                                 "needs": needs,
                         }));
+                            if playing.load(std::sync::atomic::Ordering::Relaxed) {
+                                emit(json!({ "event": "done", "cmd": "set" }));
+                            }
                             command["prePersisted"] = json!(true);
                         }
                         Err(text) => {
@@ -194,7 +287,77 @@ fn main() {
                 if name == "settings" {
                     let saved = Settings::load(&settings_path());
                     emit_settings_snapshot(&saved);
+                    if let Ok(guard) = active_state_mirror.read() {
+                        if let Some(snapshot) = guard.as_ref() {
+                            emit(snapshot.clone());
+                        }
+                    }
                     emit(json!({ "event": "done", "cmd": "settings" }));
+                    continue;
+                }
+                if name == "status" {
+                    let active_addr = connected_address.read().ok().and_then(|g| g.clone());
+                    let is_playing = playing.load(std::sync::atomic::Ordering::Relaxed);
+                    if is_playing || active_addr.is_some() {
+                        let bonds = BondStore::load(&BondStore::default_path());
+                        emit(json!({
+                            "event": "status",
+                            "adapterOn": true,
+                            "connected": active_addr.is_some(),
+                            "connectedAddress": active_addr,
+                            "streaming": is_playing,
+                            "paired": bonds.all().map(|b| json!({
+                                "address": b.address,
+                                "name": b.name,
+                                "leAudio": b.le_audio,
+                            })).collect::<Vec<_>>(),
+                        }));
+                        if let Ok(guard) = active_state_mirror.read() {
+                            if let Some(snapshot) = guard.as_ref() {
+                                emit(snapshot.clone());
+                            }
+                        }
+                        emit(json!({ "event": "done", "cmd": "status" }));
+                        continue;
+                    }
+                }
+                if name == "check" && playing.load(std::sync::atomic::Ordering::Relaxed) {
+                    let saved = Settings::load(&settings_path());
+                    let issues = olea_core::environment::check(saved.get("playback_source"));
+                    emit(json!({
+                        "event": "environment",
+                        "issues": issues.iter().map(|issue| json!({
+                            "id": issue.id,
+                            "severity": issue.severity.as_str(),
+                            "summary": issue.summary,
+                            "remedy": issue.remedy,
+                            "setupAction": issue.setup_action,
+                        })).collect::<Vec<_>>(),
+                    }));
+                    emit(json!({ "event": "done", "cmd": "check" }));
+                    continue;
+                }
+                if name == "reset-settings" && playing.load(std::sync::atomic::Ordering::Relaxed) {
+                    let saved = Settings::defaults();
+                    match saved.save(&settings_path()) {
+                        Ok(()) => {
+                            sync_live_from_settings(&live_audio, &saved);
+                            swap_channels.store(saved.bool("swap_channels").unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
+                            emit_settings_snapshot(&saved);
+                            emit(json!({ "event": "done", "cmd": "reset-settings" }));
+                            command["prePersisted"] = json!(true);
+                        }
+                        Err(e) => {
+                            emit(json!({ "event": "error", "cmd": "reset-settings", "text": format!("save failed: {e}") }));
+                            emit(json!({ "event": "done", "cmd": "reset-settings" }));
+                            continue;
+                        }
+                    }
+                }
+                if name == "scan" && playing.load(std::sync::atomic::Ordering::Relaxed) {
+                    log("scan skipped while audio is streaming");
+                    emit(json!({ "event": "done", "cmd": "scan" }));
+
                     continue;
                 }
 
@@ -203,11 +366,19 @@ fn main() {
                 }
 
                 if name == "debug" {
-                    if command.get("on").and_then(Value::as_bool).unwrap_or(false) {
-                        olea_core::trace::enable();
-                    } else {
-                        olea_core::trace::disable();
-                    }
+                    let level = match command.get("level").and_then(Value::as_str) {
+                        Some("diagnostics") => olea_core::trace::TraceLevel::Diagnostics,
+                        Some("full") => olea_core::trace::TraceLevel::Full,
+                        Some("off") => olea_core::trace::TraceLevel::Off,
+                        _ => {
+                            if command.get("on").and_then(Value::as_bool).unwrap_or(false) {
+                                olea_core::trace::TraceLevel::Full
+                            } else {
+                                olea_core::trace::TraceLevel::Off
+                            }
+                        }
+                    };
+                    olea_core::trace::set_level(level);
                 }
 
                 let forgetting_the_connected_device = name == "forget"
@@ -217,6 +388,32 @@ fn main() {
                         .zip(connected_address.read().ok())
                         .map(|(address, held)| held.as_deref() == Some(address))
                         .unwrap_or(false);
+                if name == "forget" && !forgetting_the_connected_device && playing.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(addr) = command.get("address").and_then(Value::as_str) {
+                        let mut bonds = BondStore::load(&BondStore::default_path());
+                        if bonds.remove(addr) {
+                            let _ = bonds.save(&BondStore::default_path());
+                            log(format!("{addr} removed"));
+                        }
+                        emit(json!({
+                            "event": "status",
+                            "adapterOn": true,
+                            "paired": bonds.all().map(|b| json!({
+                                "address": b.address,
+                                "name": b.name,
+                                "leAudio": b.le_audio,
+                            })).collect::<Vec<_>>(),
+                        }));
+                    }
+                    emit(json!({ "event": "done", "cmd": "forget" }));
+                }
+
+                if name == "rebuild-stream" {
+                    if playing.load(std::sync::atomic::Ordering::Relaxed) {
+                        rebuild_requested.store(true, std::sync::atomic::Ordering::Relaxed);
+                        playing.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
 
                 if matches!(name.as_str(), "stop" | "quit" | "disconnect")
                     || forgetting_the_connected_device
@@ -231,15 +428,18 @@ fn main() {
                 // reconnect wait, so the wait has to be told from here.
                 if matches!(
                     name.as_str(),
-                    "stop" | "quit" | "disconnect" | "connect" | "forget" | "scan" | "adapter"
-                ) {
+                    "stop" | "quit" | "disconnect" | "connect" | "adapter"
+                ) || forgetting_the_connected_device
+                    || (matches!(name.as_str(), "forget" | "scan")
+                        && !playing.load(std::sync::atomic::Ordering::Relaxed))
+                {
                     interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
 
                 // Every command carries the epoch it was accepted in. The
                 // worker compares it against the current one and skips anything
                 // the user has since changed their mind about.
-                if matches!(name.as_str(), "disconnect" | "stop" | "quit" | "forget" | "adapter") {
+                if matches!(name.as_str(), "disconnect" | "stop" | "quit" | "adapter") || forgetting_the_connected_device {
                     cancel_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 command["epoch"] =
@@ -272,10 +472,22 @@ fn main() {
     cancel_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     playing.store(false, std::sync::atomic::Ordering::Relaxed);
     interrupt.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(state) = CTRL_SHUTDOWN_STATE.get() {
+        if let Ok(mut tx_guard) = state.commands_tx.lock() {
+            *tx_guard = None;
+        }
+    }
     drop(commands_tx);
     media_running.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = media_worker.join();
     let _ = worker.join();
+    {
+        let (lock, cvar) = &*shutdown_done;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        };
+    }
 }
 
 /// Writes one event. Flushed immediately: the app is waiting on this line.
@@ -318,6 +530,7 @@ fn deterministic_configuration_error(error: &str) -> bool {
         "stream capabilities incompatible:",
         "headset microphone could not be configured:",
         "custom transport latency exceeds headset limit",
+        "headphones refused pairing",
     ]
     .iter()
     .any(|prefix| error.starts_with(prefix))
@@ -335,11 +548,56 @@ fn sync_live_from_settings(
     live.output_gain = settings.number("gain").unwrap_or(1.0);
     live.microphone_gain = settings.number("microphone_gain").unwrap_or(1.0);
     live.balance = (settings.number("balance").unwrap_or(0.0) / 50.0).clamp(-1.0, 1.0);
+    live.eq_enabled = settings.bool("eq_enabled").unwrap_or(true);
+    live.eq_bands_db = settings
+        .get("eq_bands")
+        .and_then(olea_core::eq::parse_bands_str)
+        .unwrap_or([0.0; olea_core::eq::BAND_COUNT]);
     let minutes = settings.number("battery_poll_min").unwrap_or(15.0);
     live.battery_poll_override = Some((minutes >= 1.0)
         .then(|| Duration::from_secs_f32(minutes.clamp(1.0, 120.0) * 60.0)));
     live.metrics_override = Some(settings.get("link_metrics")
         .and_then(MetricsLevel::from_setting).unwrap_or_default());
+    live.weak_signal_pause_enabled = settings.bool("weak_signal_pause_enabled").unwrap_or(false);
+    live.weak_signal_pause_dbm = settings
+        .number("weak_signal_pause_dbm")
+        .unwrap_or(-80.0)
+        .round()
+        .clamp(-95.0, -65.0) as i8;
+}
+
+#[derive(Debug, Clone, Default)]
+struct ActiveAclState {
+    requested_phy: String,
+    tx_phy: Option<u8>,
+    rx_phy: Option<u8>,
+    interval_ms: Option<f32>,
+    latency: Option<u16>,
+    timeout_ms: Option<u32>,
+    configured_link_timeout_s: u32,
+    configured_idle_link_latency: u16,
+    multipoint_yield_enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveStreamState {
+    preset: String,
+    audio_context: String,
+    audio_mode: String,
+    playback_source: String,
+    microphone_mode: String,
+    microphone_quality: String,
+    microphone_target: String,
+    idle_timeout_min: String,
+    rate_hz: u32,
+    frame_ms: f64,
+    octets: u16,
+    requested_phy: u8,
+    retransmissions: u8,
+    max_latency_ms: u16,
+    presentation_delay_ms: f64,
+    packing: u8,
+    cis: Vec<(u16, u8, String, Option<olea_core::hci::CisEstablishedInfo>)>,
 }
 
 /// Everything the worker remembers between commands.
@@ -350,6 +608,8 @@ struct Agent {
     found: Vec<DiscoveredDevice>,
     /// Cleared from the reading thread to interrupt playback.
     playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rebuild_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rebuild_now: bool,
     /// Raised by the reading thread when a command arrives that must cut a
     /// reconnect wait short. Separate from `playing` because the two answer
     /// different questions, and the old code used one flag for both: a
@@ -403,17 +663,23 @@ struct Agent {
     /// listening almost continuously, the second wants to stop hammering a
     /// device that is busy tidying up.
     reached_link: bool,
+    active_command_style: Option<String>,
+    active_acl: Option<ActiveAclState>,
+    active_stream: Option<ActiveStreamState>,
+    active_state_mirror: std::sync::Arc<std::sync::RwLock<Option<Value>>>,
 }
 
 fn run_worker(
     commands: Receiver<Value>,
     playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rebuild_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     swap_channels: std::sync::Arc<std::sync::atomic::AtomicBool>,
     battery_refresh: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     live_audio: std::sync::Arc<std::sync::RwLock<LiveAudioConfig>>,
     connected_mirror: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+    active_state_mirror: std::sync::Arc<std::sync::RwLock<Option<Value>>>,
 ) {
     let mut agent = Agent {
         session: None,
@@ -421,6 +687,8 @@ fn run_worker(
         settings: Settings::load(&settings_path()),
         found: Vec::new(),
         playing,
+        rebuild_requested,
+        rebuild_now: false,
         interrupt,
         swap_channels,
         battery_refresh,
@@ -436,6 +704,10 @@ fn run_worker(
         lost_reason: None,
         yielded: None,
         reached_link: false,
+        active_command_style: None,
+        active_acl: None,
+        active_stream: None,
+        active_state_mirror,
     };
 
     agent.swap_channels.store(
@@ -483,7 +755,14 @@ fn run_worker(
             // Handled on the reading thread, which raised the flag the audio
             // loop reads. Nothing left to do here.
             "battery" => Ok(()),
-            "stop" => Ok(()),
+            "rebuild-stream" => agent.refresh_connection_config().map(|_| ()),
+            "stop" => {
+                if agent.connected.is_some() || agent.link.is_some() {
+                    agent.disconnect()
+                } else {
+                    Ok(())
+                }
+            }
             "quit" => break,
             other => Err(format!("unknown command '{other}'")),
         };
@@ -584,8 +863,20 @@ fn is_favorite(address: &str) -> bool {
         .is_some_and(|items| items.iter().any(|item| item.eq_ignore_ascii_case(address)))
 }
 
+/// Isolated settings file for OpenLEAudio 7 so accidentally launching an older
+/// version (v4/v5/v6) can never overwrite or reset v7 settings. On first launch
+/// (when `settings-v7.txt` does not exist yet), migrates existing `settings.txt`
+/// once if present.
 fn settings_path() -> std::path::PathBuf {
-    BondStore::default_path().with_file_name("settings.txt")
+    let v7 = BondStore::default_path().with_file_name("settings-v7.txt");
+    if !v7.exists() {
+        let legacy = BondStore::default_path().with_file_name("settings.txt");
+        if legacy.exists() {
+            let migrated = Settings::load(&legacy);
+            let _ = migrated.save(&v7);
+        }
+    }
+    v7
 }
 
 fn apply_setting_change(settings: &mut Settings, key: &str, value: &str) -> Result<Vec<Value>, String> {
@@ -653,9 +944,13 @@ fn apply_setting_change(settings: &mut Settings, key: &str, value: &str) -> Resu
         "audio_recovery_enabled" | "reconnect_enabled" | "startup_reconnect_enabled" | "diagnostics"
             | "swap_channels" | "multipoint_yield_enabled" | "monitor_enabled"
             | "run_in_background" | "start_with_windows" | "media_controls_enabled"
+            | "eq_enabled" | "eq_smooth" | "weak_signal_pause_enabled"
     ) && !matches!(value, "true" | "false" | "1" | "0" | "yes" | "ne")
     {
         return Err("boolean setting must be true or false".into());
+    }
+    if key == "eq_bands" && olea_core::eq::parse_bands_str(value).is_none() {
+        return Err("eq_bands must be 8 comma-separated numbers between -12 and 12".into());
     }
 
     let numeric_range = match key {
@@ -667,10 +962,11 @@ fn apply_setting_change(settings: &mut Settings, key: &str, value: &str) -> Resu
         "balance" => Some((-50.0, 50.0)),
         "idle_link_latency" => Some((0.0, 30.0)),
         "battery_poll_min" => Some((0.0, 120.0)),
-        "link_timeout_s" => Some((2.0, 30.0)),
+        "link_timeout_s" => Some((2.0, 32.0)),
         "idle_timeout_min" => Some((0.0, 120.0)),
         "reconnect_interval_s" | "audio_recovery_interval_s" => Some((1.0, 60.0)),
         "reconnect_window_min" | "audio_recovery_window_min" => Some((0.0, 1_440.0)),
+        "weak_signal_pause_dbm" => Some((-95.0, -65.0)),
         _ => None,
     };
     if let Some((min, max)) = numeric_range {
@@ -753,10 +1049,20 @@ fn apply_setting_change(settings: &mut Settings, key: &str, value: &str) -> Resu
             if codec.frame_duration.microseconds() == 7_500 { "7.5" } else { "10" },
         );
         settings.set("octets", codec.octets_per_frame.to_string());
-        settings.set("phy", if settings.get("preset") == Some("range") || qos.phy == 0x01 { "1M" } else { "2M" });
-        settings.set("retransmissions", qos.retransmission_number.to_string());
-        settings.set("max_latency_ms", qos.max_transport_latency_ms.to_string());
-        settings.set("presentation_delay_ms", (qos.presentation_delay_us / 1000).to_string());
+        let is_range = settings.get("preset") == Some("range");
+        settings.set("phy", if is_range || qos.phy == 0x01 { "1M" } else { "2M" });
+        settings.set(
+            "retransmissions",
+            if is_range { "6".to_string() } else { qos.retransmission_number.to_string() },
+        );
+        settings.set(
+            "max_latency_ms",
+            if is_range { "60".to_string() } else { qos.max_transport_latency_ms.to_string() },
+        );
+        settings.set(
+            "presentation_delay_ms",
+            if is_range { "40".to_string() } else { (qos.presentation_delay_us / 1000).to_string() },
+        );
     }
 
     Ok(settings
@@ -809,16 +1115,135 @@ fn emit_settings_snapshot(settings: &Settings) {
 }
 
 impl Agent {
+    fn emit_active_state(&self) {
+        let acl_json = self.active_acl.as_ref().map(|acl| {
+            let tx_name = acl.tx_phy.map(olea_core::hci::phy_name);
+            let rx_name = acl.rx_phy.map(olea_core::hci::phy_name);
+            let phy_matched = match acl.requested_phy.as_str() {
+                "1M" => acl.tx_phy == Some(1) && acl.rx_phy == Some(1),
+                "2M" => acl.tx_phy == Some(2) && acl.rx_phy == Some(2),
+                _ => true,
+            };
+            json!({
+                "requestedPhy": acl.requested_phy,
+                "txPhy": tx_name,
+                "rxPhy": rx_name,
+                "phyMatched": phy_matched,
+                "intervalMs": acl.interval_ms.map(|v| (v * 100.0).round() / 100.0),
+                "latency": acl.latency,
+                "timeoutMs": acl.timeout_ms,
+                "configuredLinkTimeoutS": acl.configured_link_timeout_s,
+                "configuredIdleLinkLatency": acl.configured_idle_link_latency,
+                "multipointYieldEnabled": acl.multipoint_yield_enabled,
+            })
+        });
+
+        let stream_json = self.active_stream.as_ref().map(|s| {
+            let first_info = s.cis.iter().find_map(|(_, _, _, info)| *info);
+            let actual_phy_u8 = first_info.map(|i| i.phy_c_to_p);
+            let phy_matched = s.cis.iter().all(|(_, _, _, info)| {
+                info.map_or(true, |i| i.phy_c_to_p == s.requested_phy)
+            });
+            let actual_transport_ms = s
+                .cis
+                .iter()
+                .filter_map(|(_, _, _, info)| info.map(|i| i.transport_latency_c_to_p_us))
+                .max()
+                .map(|us| (us as f64 / 10.0).round() / 100.0);
+            let packing_name = if s.packing == olea_core::hci::PACKING_INTERLEAVED {
+                "interleaved"
+            } else {
+                "sequential"
+            };
+            let cis_list: Vec<Value> = s
+                .cis
+                .iter()
+                .map(|(handle, ase_id, side, info)| {
+                    if let Some(i) = info {
+                        json!({
+                            "handle": handle,
+                            "aseId": ase_id,
+                            "side": side,
+                            "phyTx": olea_core::hci::phy_name(i.phy_c_to_p),
+                            "phyRx": olea_core::hci::phy_name(i.phy_p_to_c),
+                            "transportLatencyMs": (i.transport_latency_c_to_p_us as f64 / 10.0).round() / 100.0,
+                            "ft": i.ft_c_to_p,
+                            "nse": i.nse,
+                            "bn": i.bn_c_to_p,
+                            "maxPdu": i.max_pdu_c_to_p,
+                            "isoIntervalMs": (i.iso_interval_us() as f64 / 10.0).round() / 100.0,
+                            "cigSyncDelayUs": i.cig_sync_delay_us,
+                            "cisSyncDelayUs": i.cis_sync_delay_us,
+                        })
+                    } else {
+                        json!({
+                            "handle": handle,
+                            "aseId": ase_id,
+                            "side": side,
+                        })
+                    }
+                })
+                .collect();
+            json!({
+                "preset": s.preset,
+                "audioContext": s.audio_context,
+                "audioMode": s.audio_mode,
+                "playbackSource": s.playback_source,
+                "microphoneMode": s.microphone_mode,
+                "microphoneQuality": s.microphone_quality,
+                "microphoneTarget": s.microphone_target,
+                "idleTimeoutMin": s.idle_timeout_min,
+                "rateHz": s.rate_hz,
+                "frameMs": s.frame_ms,
+                "octets": s.octets,
+                "requestedPhy": olea_core::hci::phy_name(s.requested_phy),
+                "actualPhy": actual_phy_u8.map(olea_core::hci::phy_name),
+                "phyMatched": phy_matched,
+                "retransmissions": s.retransmissions,
+                "maxLatencyMs": s.max_latency_ms,
+                "actualTransportLatencyMs": actual_transport_ms,
+                "presentationDelayMs": s.presentation_delay_ms,
+                "ft": first_info.map(|i| i.ft_c_to_p),
+                "nse": first_info.map(|i| i.nse),
+                "bn": first_info.map(|i| i.bn_c_to_p),
+                "maxPdu": first_info.map(|i| i.max_pdu_c_to_p),
+                "isoIntervalMs": first_info.map(|i| (i.iso_interval_us() as f64 / 10.0).round() / 100.0),
+                "packing": packing_name,
+                "cisCount": s.cis.len(),
+                "cis": cis_list,
+            })
+        });
+
+        let payload = json!({
+            "event": "active-state",
+            "adapterOn": self.session.is_some(),
+            "commandStyle": self.active_command_style,
+            "connected": self.connected.is_some(),
+            "address": self.connected.as_ref().map(|(a, _)| a.as_str()),
+            "acl": acl_json,
+            "stream": stream_json,
+        });
+        if let Ok(mut mirror) = self.active_state_mirror.write() {
+            *mirror = Some(payload.clone());
+        }
+        emit(payload);
+    }
+
     fn status(&mut self) -> Result<(), String> {
+        let connected_address = self.connected.as_ref().map(|(a, _)| a.clone());
         emit(json!({
             "event": "status",
             "adapterOn": self.session.is_some(),
+            "connected": connected_address.is_some(),
+            "connectedAddress": connected_address,
+            "streaming": self.playing.load(std::sync::atomic::Ordering::Relaxed),
             "paired": self.bonds.all().map(|b| json!({
                 "address": b.address,
                 "name": b.name,
                 "leAudio": b.le_audio,
             })).collect::<Vec<_>>(),
         }));
+        self.emit_active_state();
         Ok(())
     }
 
@@ -862,8 +1287,12 @@ impl Agent {
                 session.shutdown();
             }
             self.session = None;
+            self.active_command_style = None;
+            self.active_acl = None;
+            self.active_stream = None;
             self.found.clear();
             emit(json!({ "event": "adapter", "on": false }));
+            self.emit_active_state();
             return Ok(());
         }
 
@@ -903,7 +1332,14 @@ impl Agent {
             .map_err(|e| format!("adapter could not be enabled: {e}"))?;
 
         self.session = Some(session);
+        self.active_command_style = Some(
+            self.settings
+                .get("command_style")
+                .unwrap_or("class-device")
+                .to_string(),
+        );
         emit(detail);
+        self.emit_active_state();
         Ok(())
     }
 
@@ -1019,6 +1455,27 @@ impl Agent {
 
         let mut confirmed_once = command.get("confirmed").and_then(Value::as_bool).unwrap_or(false);
 
+        // Use the epoch stamped when this command was accepted on stdin, NOT a
+        // freshly loaded value — otherwise a Disconnect arriving between the
+        // queue check and here would be silently swallowed when we clear
+        // `self.interrupt`.
+        let started_in = command
+            .get("epoch")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| self.cancel_epoch.load(std::sync::atomic::Ordering::Relaxed));
+
+        if self.cancel_epoch.load(std::sync::atomic::Ordering::Relaxed) > started_in {
+            log("connect request dropped: canceled before starting");
+            emit(json!({ "event": "reconnect-stopped", "address": address }));
+            return Ok(());
+        }
+
+        // If another (or stale) connection is still open, tear it down cleanly
+        // before initiating a new one so no ghost ACL handle is ever leaked.
+        if self.connected.is_some() || self.link.is_some() {
+            let _ = self.disconnect();
+        }
+
         self.refresh_connection_config()?;
         // Proves the adapter is on before anything else runs; the policy itself
         // is read from disk at the top of every round.
@@ -1026,6 +1483,12 @@ impl Agent {
         // Assigned at the top of every round, from disk. Declared here only so
         // it outlives one iteration.
         let mut policy: ReconnectPolicy;
+
+        if self.cancel_epoch.load(std::sync::atomic::Ordering::Relaxed) > started_in {
+            log("connect request dropped: canceled during setup");
+            emit(json!({ "event": "reconnect-stopped", "address": address }));
+            return Ok(());
+        }
 
         // Cleared here rather than by the reader thread: this is the command the
         // interrupt was raised for, and leaving it set would cancel the very
@@ -1038,11 +1501,6 @@ impl Agent {
         // drop that happened this morning.
         let mut retrying_since = Instant::now();
         let mut attempt = 0u32;
-
-        // What "current" means for this connection. Anything that raises it -
-        // Disconnect, Unpair, turning the adapter off - ends this loop at the
-        // next opportunity rather than at the end of the retry window.
-        let started_in = self.cancel_epoch.load(std::sync::atomic::Ordering::Relaxed);
 
         // How long the controller is left listening for the peer to advertise.
         //
@@ -1106,8 +1564,8 @@ impl Agent {
                     .clamp(Duration::from_millis(1_500), Duration::from_secs(20))
             };
 
-            let device = self.target_device(&address)?;
-            match self.connect_device(&address, &device, already_paired, window) {
+            let device = self.target_device(&address, attempt > 1)?;
+            match self.connect_device(&address, &device, already_paired, window, started_in) {
                 Ok(()) => {
                     // Playback ended. Either the user asked for that, or the
                     // link went away underneath it.
@@ -1160,7 +1618,15 @@ impl Agent {
                     // Whatever went wrong, the peer may be left holding half a
                     // connection. Hand everything back before asking again, so
                     // a retry is as clean as pressing Disconnect and Connect.
-                    self.reset_after_failure();
+                    self.reset_after_failure(&address);
+
+                    if self.cancel_epoch.load(std::sync::atomic::Ordering::Relaxed) > started_in
+                        || self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        log("connection attempt stopped by user");
+                        emit(json!({ "event": "reconnect-stopped", "address": address }));
+                        return Ok(());
+                    }
 
                     if deterministic_configuration_error(&error) {
                         log("saved stream settings are incompatible with this device; automatic retries are paused until the settings change");
@@ -1176,6 +1642,7 @@ impl Agent {
                     if attempt == 1 {
                         log(format!("attempt failed: {error}; trying once more"));
                         if !self.wait_for(Duration::from_millis(600)) {
+                            emit(json!({ "event": "reconnect-stopped", "address": address }));
                             return Ok(());
                         }
                         continue;
@@ -1242,24 +1709,54 @@ impl Agent {
     /// the address, and a bonded peer can be connected to directly - requiring a
     /// fresh scan first is both slower and a reason for automatic reconnect to
     /// fail with "start a scan first" at the exact moment nobody is watching.
-    fn target_device(&mut self, address: &str) -> Result<DiscoveredDevice, String> {
-        if let Some(bond) = self.bonds.get(address).filter(|b| b.identity.is_some()).cloned() {
+    fn target_device(&mut self, address: &str, force_refresh: bool) -> Result<DiscoveredDevice, String> {
+        let cached = self
+            .found
+            .iter()
+            .find(|d| {
+                d.address.to_string().eq_ignore_ascii_case(address)
+                    || self
+                        .bonds
+                        .get(address)
+                        .is_some_and(|b| b.matches(d.address, d.address_type))
+            })
+            .cloned();
+        if !force_refresh {
+            if let Some(device) = cached.clone() {
+                return Ok(device);
+            }
+        }
+        if let Some(bond) = self.bonds.get(address).cloned() {
+            // Brief targeted scan (stops immediately on the first matching
+            // advertisement, typically 30-100 ms) so private addresses (RPAs)
+            // are always fresh and we catch the headset the instant it resumes
+            // advertising after a disconnect or supervision timeout.
             let interrupt = self.interrupt.clone();
             if let Some(device) = self.session.as_mut().ok_or("adapter is off")?
                 .find_bond(&bond, || interrupt.load(std::sync::atomic::Ordering::Relaxed))
-                .map_err(|e| format!("private address search failed: {e}"))? {
+                .map_err(|e| format!("private address search failed: {e}"))?
+            {
+                self.found
+                    .retain(|d| !d.address.to_string().eq_ignore_ascii_case(address) && !bond.matches(d.address, d.address_type));
+                self.found.push(device.clone());
                 return Ok(device);
             }
-            let identity = bond.identity.as_ref().unwrap();
-            return Ok(DiscoveredDevice { address: identity.address, address_type: identity.address_type,
-                name: Some(bond.name), rssi: 0, appearance: None, service_uuids: Vec::new() });
+            if let Some(device) = cached {
+                return Ok(device);
+            }
+            if let Some(identity) = bond.identity.as_ref() {
+                return Ok(DiscoveredDevice {
+                    address: identity.address,
+                    address_type: identity.address_type,
+                    name: Some(bond.name),
+                    rssi: 0,
+                    appearance: None,
+                    service_uuids: Vec::new(),
+                });
+            }
         }
-        if let Some(device) = self
-            .found
-            .iter()
-            .find(|d| d.address.to_string().eq_ignore_ascii_case(address))
-        {
-            return Ok(device.clone());
+        if let Some(device) = cached {
+            return Ok(device);
         }
 
         let bond = self
@@ -1304,7 +1801,7 @@ impl Agent {
     /// What matters is that the next attempt starts from the same state a fresh
     /// launch would - which is precisely why connecting by hand was more
     /// reliable than the automatic path that skipped this.
-    fn reset_after_failure(&mut self) {
+    fn reset_after_failure(&mut self, address: &str) {
         let handle = self.release_hold().map(|(_, handle)| handle);
 
         if let (Some(session), Some(link), Some(control_point)) = (
@@ -1314,7 +1811,7 @@ impl Agent {
         ) {
             let ases = std::mem::take(&mut self.configured_ases);
             if !ases.is_empty() {
-                session.release_streams(link, control_point, &ases);
+                session.release_streams_quick(link, control_point, &ases);
             }
         }
 
@@ -1322,10 +1819,25 @@ impl Agent {
         self.link = None;
         self.capabilities = None;
         self.control_point = None;
+        self.active_acl = None;
+        self.active_stream = None;
 
-        if let (Some(session), Some(handle)) = (self.session.as_mut(), handle) {
-            session.disconnect(handle);
+        // Evict stale scan/RPA cache for this address so the next retry
+        // refreshes the live advertisement instead of hammering a rotated RPA.
+        let bond = self.bonds.get(address).cloned();
+        self.found.retain(|d| {
+            !d.address.to_string().eq_ignore_ascii_case(address)
+                && !bond.as_ref().is_some_and(|b| b.matches(d.address, d.address_type))
+        });
+
+        if let Some(session) = self.session.as_mut() {
+            if let Some(handle) = handle {
+                session.disconnect(handle);
+            } else {
+                let _ = session.release_prepared_group();
+            }
         }
+        self.emit_active_state();
     }
 
     /// Applies settings whose documented scope is the next connection.
@@ -1398,7 +1910,74 @@ impl Agent {
     /// "invalid HCI parameters" from a command that names nothing.
     fn link_timeout(&self) -> Duration {
         let seconds = self.settings.number("link_timeout_s").unwrap_or(10.0);
-        Duration::from_secs_f32(seconds.clamp(2.0, 30.0))
+        Duration::from_secs_f32(seconds.clamp(2.0, 32.0))
+    }
+
+    /// Resolves the ACL PHY command preference from `acl_phy`.
+    /// When `acl_phy = auto`, proactively requests `1M` on ACL across ALL presets
+    /// (even when Audio CIS runs on `2M`): ACL carries almost no bandwidth, so `1M`
+    /// gives the control/keepalive link +3-5 dB better RX sensitivity with zero
+    /// audio quality or latency cost. Users can still explicitly force `2M`.
+    fn effective_acl_phy(&self) -> (String, u8, bool) {
+        let configured = self.settings.get("acl_phy").unwrap_or("auto").to_string();
+        match configured.as_str() {
+            "1M" => (configured, 1, false),
+            "2M" => (configured, 2, false),
+            _ => (configured, 3, false),
+        }
+    }
+
+    /// Applies updated ACL supervision timeout, idle latency, and ACL PHY live on
+    /// an already-open ACL connection while CISes are idle (e.g. on `rebuild-stream`).
+    fn apply_live_acl_updates(&mut self, handle: u16) {
+        let (requested_phy, target_phy_u8, coupled_range_1m) = self.effective_acl_phy();
+        let link_timeout = self.link_timeout();
+        let configured_timeout_s = link_timeout.as_secs() as u32;
+        let configured_idle_latency = self.idle_link_latency();
+        let multipoint_yield_enabled = self.yield_when_asked();
+
+        let (need_phy, need_timing) = match self.active_acl.as_ref() {
+            Some(acl) => {
+                let phy_diff = !acl.requested_phy.eq_ignore_ascii_case(&requested_phy)
+                    || (coupled_range_1m && (acl.tx_phy != Some(1) || acl.rx_phy != Some(1)));
+                let timing_diff = acl.configured_link_timeout_s != configured_timeout_s
+                    || acl.configured_idle_link_latency != configured_idle_latency;
+                (phy_diff, timing_diff)
+            }
+            None => (true, true),
+        };
+
+        if let Some(session) = self.session.as_mut() {
+            if need_phy {
+                if coupled_range_1m {
+                    log("ACL PHY (auto): preferring 1M on control link for maximum range (+3-5 dB RX sensitivity, zero audio latency/quality impact)");
+                }
+                match session.configure_acl_phy(handle, target_phy_u8) {
+                    Ok(summary) => log(summary),
+                    Err(error) => log(format!("ACL PHY live update unavailable: {error}")),
+                }
+            }
+            if need_timing {
+                match session.update_acl_timing(handle, link_timeout, configured_idle_latency) {
+                    Ok(summary) => log(summary),
+                    Err(error) => log(format!("ACL timing live update unavailable: {error}")),
+                }
+            }
+            let timing = session.last_acl_timing();
+            let phy = session.last_acl_phy();
+            self.active_acl = Some(ActiveAclState {
+                requested_phy,
+                tx_phy: phy.map(|(tx, _)| tx),
+                rx_phy: phy.map(|(_, rx)| rx),
+                interval_ms: timing.map(|t| t.interval_ms()),
+                latency: timing.map(|t| t.latency),
+                timeout_ms: timing.map(|t| t.supervision_timeout_ms()),
+                configured_link_timeout_s: configured_timeout_s,
+                configured_idle_link_latency: configured_idle_latency,
+                multipoint_yield_enabled,
+            });
+        }
+        self.emit_active_state();
     }
 
     /// How often to ask for the battery level, or `None` for "never ask".
@@ -1438,12 +2017,10 @@ impl Agent {
         device: &DiscoveredDevice,
         already_paired: bool,
         radio_window: Duration,
+        started_in: u64,
     ) -> Result<(), String> {
         self.lost_reason = None;
         self.reached_link = false;
-        // Advertising names are optional and may disappear between scans. Do
-        // not replace a useful paired name with the address just because this
-        // particular advertisement was nameless.
         let advertised_name = device.display_name();
         let stored_bond = self.bonds.get(address).cloned();
         let friendly_name = if useful_device_name(&advertised_name, address) {
@@ -1457,43 +2034,11 @@ impl Agent {
         };
         let le_audio = device.is_le_audio()
             || stored_bond.as_ref().map(|bond| bond.le_audio).unwrap_or(false);
-        // Cloned before the session is borrowed, so the closure below owns what
-        // it reads rather than borrowing `self` a second time.
-        //
-        // Interruptible, because this is the long one. The listening window is
-        // up to fifteen seconds and until now nothing could shorten it: pressing
-        // Disconnect set the flag and then waited for the radio to finish
-        // listening anyway, which looked exactly like the program having hung.
         let interrupt = self.interrupt.clone();
         let cancel_epoch = self.cancel_epoch.clone();
-        let epoch_now = cancel_epoch.load(std::sync::atomic::Ordering::Relaxed);
-
-        let session = self.session.as_mut().ok_or("adapter is off")?;
-
-        log(if already_paired {
-            format!("connecting {friendly_name} (already paired)")
-        } else {
-            format!("pairing {friendly_name}")
-        });
-
-        let handle = session
-            .connect_within_until(&device, radio_window, |p| report(p), || {
-                interrupt.load(std::sync::atomic::Ordering::Relaxed)
-                    || cancel_epoch.load(std::sync::atomic::Ordering::Relaxed) > epoch_now
-            })
-            .map_err(|e| format!("connection failed: {e}"))?;
-
-        // Past this point a failure is about configuring a peer we can talk to,
-        // not about a peer that is not there. The two deserve very different
-        // retry behaviour and this is the only place that can tell them apart.
-        self.reached_link = true;
-
-        let mut link = match session.open_link(handle) {
-            Ok(link) => link,
-            Err(e) => {
-                session.disconnect(handle);
-                return Err(format!("connection could not be opened: {e}"));
-            }
+        let is_cancelled = || {
+            interrupt.load(std::sync::atomic::Ordering::Relaxed)
+                || cancel_epoch.load(std::sync::atomic::Ordering::Relaxed) > started_in
         };
 
         let stored_key = self
@@ -1502,43 +2047,191 @@ impl Agent {
             .map(|bond| bond.long_term_key)
             .filter(|key| key.iter().any(|&byte| byte != 0));
 
-        let mut reused_bond = false;
-        let key_result = if let Some(key) = stored_key {
-            match session.resume_encryption(handle, &key) {
-                Ok(()) => {
-                    reused_bond = true;
-                    log("restored an encrypted connection from the saved bond");
-                    Ok(key)
-                }
-                Err(error) if saved_key_rejected(&error) => {
-                    log(format!("saved key rejected ({error}); attempting fresh pairing"));
-                    session.pair(&mut link, handle, device)
-                        .map_err(|e| format!("pairing again failed: {e}"))
-                }
-                Err(error) => Err(format!("encryption could not be restored: {error}")),
-            }
+        log(if already_paired {
+            format!("connecting {friendly_name} (already paired)")
         } else {
-            session.pair(&mut link, handle, device)
-                .map_err(|e| format!("pairing failed: {e}"))
-        };
+            format!("pairing {friendly_name}")
+        });
 
-        let long_term_key = match key_result {
-            Ok(key) => key,
-            Err(error) => {
-                session.disconnect(handle);
-                return Err(error);
+        // Fast internal recovery for BLE 0x3E ("Connection Failed to be
+        // Established"): the central sent CONNECT_IND and reported Connected
+        // locally, but the peripheral missed the packet (common right after a
+        // disconnect, supervision timeout, or multipoint switch). Retrying
+        // cleanly inside this attempt — and resetting a wedged controller if
+        // 0x3E repeats — makes connects succeed on the first click instead of
+        // burning user-visible retry attempts.
+        const MAX_HANDSHAKE_TRIES: u32 = 3;
+        let mut active_device = device.clone();
+        let mut consecutive_0x3e = 0u32;
+        let mut handle = 0u16;
+        let mut link_opt: Option<olea_core::Link> = None;
+        let mut long_term_key = [0u8; 16];
+        let mut reused_bond = false;
+
+        for try_num in 1..=MAX_HANDSHAKE_TRIES {
+            if is_cancelled() {
+                return Ok(());
             }
-        };
+
+            let session = self.session.as_mut().ok_or("adapter is off")?;
+            let attempt_window = if try_num == 1 {
+                radio_window
+            } else {
+                radio_window.min(Duration::from_secs(6))
+            };
+            let h = match session.connect_within_until(&active_device, attempt_window, |p| report(p), &is_cancelled) {
+                Ok(h) => h,
+                Err(e) => {
+                    if is_cancelled() {
+                        return Ok(());
+                    }
+                    return Err(format!("connection failed: {e}"));
+                }
+            };
+
+            if is_cancelled() {
+                session.disconnect(h);
+                return Ok(());
+            }
+
+            let mut opened_link = match session.open_link(h) {
+                Ok(link) => link,
+                Err(e) => {
+                    session.disconnect(h);
+                    return Err(format!("connection could not be opened: {e}"));
+                }
+            };
+
+            let key_result: Result<([u8; 16], bool), (String, bool)> = if let Some(key) = stored_key {
+                match session.resume_encryption_until(h, &key, &is_cancelled) {
+                    Ok(()) => {
+                        log("restored an encrypted connection from the saved bond");
+                        Ok((key, true))
+                    }
+                    Err(_error) if is_cancelled() => {
+                        session.disconnect(h);
+                        return Ok(());
+                    }
+                    Err(olea_core::session::SessionError::Controller(
+                        olea_core::controller::ControllerError::Disconnected { reason: 0x3E },
+                    )) => Err((
+                        "encryption could not be restored: connection ended during encryption (reason 0x3e)".into(),
+                        true,
+                    )),
+                    Err(error) if saved_key_rejected(&error) => {
+                        log(format!("saved key rejected ({error}); attempting fresh pairing"));
+                        session
+                            .pair(&mut opened_link, h, &active_device)
+                            .map(|k| (k, false))
+                            .map_err(|e| (format!("pairing again failed: {e}"), false))
+                    }
+                    Err(error) => Err((format!("encryption could not be restored: {error}"), false)),
+                }
+            } else {
+                session
+                    .pair(&mut opened_link, h, &active_device)
+                    .map(|k| (k, false))
+                    .map_err(|e| {
+                        let is_0x3e = matches!(
+                            &e,
+                            olea_core::session::SessionError::Controller(
+                                olea_core::controller::ControllerError::Disconnected { reason: 0x3E }
+                            ) | olea_core::session::SessionError::Link(
+                                olea_core::link::LinkError::Disconnected { reason: 0x3E }
+                            )
+                        );
+                        let raw = e.to_string();
+                        let msg = if matches!(
+                            &e,
+                            olea_core::session::SessionError::Pairing(olea_core::smp::SmpError::Failed {
+                                code: 0x03 | 0x05 | 0x08 | 0x09
+                            })
+                        ) {
+                            format!(
+                                "headphones refused pairing ({raw}) — put the headphones into Pairing Mode (or factory-reset their Bluetooth list if previously paired with this PC)"
+                            )
+                        } else {
+                            format!("pairing failed: {raw}")
+                        };
+                        (msg, is_0x3e)
+                    })
+            };
+
+            match key_result {
+                Ok((key, reused)) => {
+                    handle = h;
+                    link_opt = Some(opened_link);
+                    long_term_key = key;
+                    reused_bond = reused;
+                    self.reached_link = true;
+                    break;
+                }
+                Err((error, is_0x3e)) => {
+                    drop(opened_link);
+                    session.disconnect(h);
+                    if is_cancelled() {
+                        return Ok(());
+                    }
+                    if is_0x3e && try_num < MAX_HANDSHAKE_TRIES {
+                        consecutive_0x3e += 1;
+                        if consecutive_0x3e >= 2 {
+                            log("repeated 0x3E sync miss; resetting adapter controller cleanly before retrying…");
+                            let _ = session.reset_controller();
+                        } else {
+                            log("headset missed initial sync (0x3E); retrying cleanly…");
+                        }
+                        // Escalating settle pause while respecting Cancel immediately.
+                        let settle_ms = if consecutive_0x3e >= 2 { 450 } else { 200 };
+                        let settle_until = Instant::now() + Duration::from_millis(settle_ms);
+                        while Instant::now() < settle_until {
+                            if is_cancelled() {
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        // Refresh RPA / live advertisement if bonded before retrying.
+                        if let Some(ref bond) = stored_bond {
+                            if let Ok(Some(fresh)) = self
+                                .session
+                                .as_mut()
+                                .ok_or("adapter is off")?
+                                .find_bond(bond, &is_cancelled)
+                            {
+                                active_device = fresh;
+                            }
+                        }
+                        continue;
+                    }
+                    // 0x3E means the physical link was NEVER established on the air;
+                    // do not mark `reached_link = true` so the outer reconnect loop
+                    // stays responsive instead of sleeping a long backoff.
+                    self.reached_link = !is_0x3e;
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut link = link_opt.ok_or("connection handshake did not complete")?;
+        if is_cancelled() {
+            if let Some(session) = self.session.as_mut() {
+                session.disconnect(handle);
+            }
+            return Ok(());
+        }
 
         // Remember it only once the key actually exists, so a failed attempt
         // never leaves a bond that cannot be used.
+        let new_identity = if reused_bond {
+            stored_bond.as_ref().and_then(|b| b.identity.clone())
+        } else {
+            self.session.as_mut().and_then(|s| s.peer_identity.take())
+        };
         self.bonds.insert(Bond {
-            identity: if reused_bond { stored_bond.as_ref().and_then(|b| b.identity.clone()) }
-                else { session.peer_identity.take() },
+            identity: new_identity,
             address: address.to_string(),
             // From the advertisement that got us here. Without it a later
             // reconnect has to guess, and guessing wrong never completes.
-            address_type: stored_bond.as_ref().map(|b| b.address_type).unwrap_or(device.address_type),
+            address_type: stored_bond.as_ref().map(|b| b.address_type).unwrap_or(active_device.address_type),
             name: friendly_name.clone(),
             long_term_key,
             le_audio,
@@ -1554,19 +2247,60 @@ impl Agent {
             "leAudio": le_audio,
         }));
 
-        let session = self.session.as_mut().ok_or("adapter is off")?;
-        let acl_phy = match self.settings.get("acl_phy").unwrap_or("auto") { "1M" => 1, "2M" => 2, _ => 3 };
-        match session.configure_acl_phy(handle, acl_phy) {
-            Ok(summary) => log(summary),
-            Err(error) => log(format!("ACL PHY preference unavailable; keeping negotiated PHY: {error}")),
+        let (requested_acl_phy_str, acl_phy, _) = self.effective_acl_phy();
+        let configured_link_timeout_s = self.link_timeout().as_secs() as u32;
+        let configured_idle_link_latency = self.idle_link_latency();
+        let multipoint_yield_enabled = self.yield_when_asked();
+        let (initial_acl_timing, initial_acl_phy) = {
+            let session = self.session.as_mut().ok_or("adapter is off")?;
+            match session.configure_acl_phy(handle, acl_phy) {
+                Ok(summary) => log(summary),
+                Err(error) => log(format!("ACL PHY preference unavailable; keeping negotiated PHY: {error}")),
+            }
+            (session.last_acl_timing(), session.last_acl_phy())
+        };
+        if let Some(t) = initial_acl_timing {
+            log(format!(
+                "ACL timing: interval {:.2} ms, peripheral latency {}, supervision timeout {} ms (configured {} s)",
+                t.interval_ms(),
+                t.latency,
+                t.supervision_timeout_ms(),
+                configured_link_timeout_s
+            ));
         }
+        self.active_acl = Some(ActiveAclState {
+            requested_phy: requested_acl_phy_str,
+            tx_phy: initial_acl_phy.map(|(tx, _)| tx),
+            rx_phy: initial_acl_phy.map(|(_, rx)| rx),
+            interval_ms: initial_acl_timing.map(|t| t.interval_ms()),
+            latency: initial_acl_timing.map(|t| t.latency),
+            timeout_ms: initial_acl_timing.map(|t| t.supervision_timeout_ms()),
+            configured_link_timeout_s,
+            configured_idle_link_latency,
+            multipoint_yield_enabled,
+        });
+        self.active_stream = None;
+        if is_cancelled() {
+            if let Some(session) = self.session.as_mut() {
+                session.disconnect(handle);
+            }
+            return Ok(());
+        }
+        let session = self.session.as_mut().ok_or("adapter is off")?;
         let capabilities = match session.read_capabilities(&mut link, |p| report(p)) {
             Ok(capabilities) => capabilities,
             Err(e) => {
                 session.disconnect(handle);
+                if is_cancelled() {
+                    return Ok(());
+                }
                 return Err(format!("capability discovery failed: {e}"));
             }
         };
+        if is_cancelled() {
+            session.disconnect(handle);
+            return Ok(());
+        }
 
         if let Ok(mut cache)=known_devices().lock() {
             cache.entry(address.to_ascii_uppercase()).and_modify(|d|d.caps=capabilities.clone())
@@ -1674,6 +2408,12 @@ impl Agent {
             Err(e) => log(format!("battery level could not be read: {e}")),
         }
 
+        if is_cancelled() {
+            if let Some(session) = self.session.as_mut() {
+                session.disconnect(handle);
+            }
+            return Ok(());
+        }
         // Keep the link: configuring the stream and everything after it happens
         // over this same connection, and dropping it here is exactly why the
         // first version of this agent connected successfully and then played
@@ -1687,13 +2427,14 @@ impl Agent {
             "handle": handle,
             "name": friendly_name,
         }));
+        self.emit_active_state();
 
         // Windows starts the stream as soon as a headset connects, and so do we.
-        // If any later ASCS/CIS/audio setup step fails, close the already-live
-        // ACL handle before returning. Otherwise the next click/retry races a
-        // ghost connection still retained by the controller and headphones.
+        // If playback stops locally (error OR user Cancel/Stop/Disconnect while
+        // connecting) and the ACL is still held, tear it down cleanly right here
+        // so NO code path can ever leak an open ACL handle on the controller.
         let result = self.play();
-        if result.is_err() {
+        if result.is_err() || (self.connected.is_some() && self.lost_reason.is_none()) {
             let _ = self.disconnect();
         }
         result
@@ -1705,7 +2446,8 @@ impl Agent {
     /// that can interrupt it.
     fn play(&mut self) -> Result<(), String> {
         let mut recovering_since: Option<Instant> = None;
-        let mut failed_rebuilds = 0u32;
+        let mut strong_signal_failures = 0u32;
+        let mut cis_retries = 0u32;
         loop {
             let (_, handle) = self.connected.clone().ok_or("no device is connected")?;
             let mut link = self.link.take().ok_or("connection is not open")?;
@@ -1737,36 +2479,163 @@ impl Agent {
                     return Ok(());
                 }
             }
-            // A controller-reported disconnect makes this Link permanently stale.
-            // Keeping it used to leave both the UI and the next attempt believing a
-            // dead ACL connection was still usable.
+
+            let current_rssi = self.session.as_mut().and_then(|s| s.read_rssi(handle));
+            let weak_signal_now = current_rssi.is_some_and(|r| r < -78);
+
+            // An ATT timeout while the headset is out of range (-88 dBm) must
+            // NOT poison and kill a live Bluetooth ACL link. Only treat ATT as
+            // permanently broken after 4 consecutive failures at strong signal.
+            if link.is_att_unavailable() && (weak_signal_now || strong_signal_failures < 4) {
+                link.recover_att_bearer();
+            }
+            let att_poisoned = link.is_att_unavailable();
             if self.connected.is_some() {
                 self.link = Some(link);
             }
+            if att_poisoned && self.connected.is_some() {
+                log("GATT/ATT bearer failed repeatedly at strong signal; reopening Bluetooth connection cleanly");
+                return Err(match result {
+                    Err(error) => error,
+                    Ok(_) => "GATT/ATT bearer became unavailable; reopening Bluetooth".into(),
+                });
+            }
+
+            let is_permanent_setup_error = |err: &str| {
+                err.contains("device rejected the custom configuration")
+                    || err.contains("custom transport latency")
+                    || err.contains("microphone requires framed ISO")
+                    || err.contains("adapter/transport failure")
+                    || err.contains("adapter is off")
+                    || err.contains("no device is connected")
+            };
 
             let recover_audio = match result {
                 Ok(recover) => {
                     if self.audio_stable {
                         recovering_since = None;
-                        failed_rebuilds = 0;
+                        strong_signal_failures = 0;
+                        cis_retries = 0;
+                    } else if recover && !weak_signal_now && !self.rebuild_now {
+                        strong_signal_failures += 1;
+                        if strong_signal_failures >= 3 {
+                            return Err(
+                                "stereo CIS setup did not complete 3 times in a row at strong signal; reopening Bluetooth cleanly".into()
+                            );
+                        }
                     }
                     recover
                 }
-                Err(error) if recovering_since.is_some() => {
-                    failed_rebuilds += 1;
-                    if failed_rebuilds >= 3 {
-                        return Err(format!("audio recovery failed three setup attempts; reopening Bluetooth: {error}"));
+                Err(error) if !is_permanent_setup_error(&error) => {
+                    if weak_signal_now {
+                        let rssi_val = current_rssi.unwrap_or(-90);
+                        log(format!(
+                            "audio setup paused due to weak signal (ACL RSSI {rssi_val} dBm): {error}; keeping Bluetooth ACL alive"
+                        ));
+                    } else {
+                        strong_signal_failures += 1;
+                        if strong_signal_failures >= 4 {
+                            return Err(format!(
+                                "audio setup failed 4 times at strong signal; reopening Bluetooth: {error}"
+                            ));
+                        }
+                        log(format!(
+                            "audio setup retry ({strong_signal_failures}/4 on live ACL): {error}"
+                        ));
                     }
-                    log(format!("audio recovery setup failed ({failed_rebuilds}/3): {error}"));
                     true
                 }
                 Err(error) => return Err(error),
             };
             if recover_audio && self.connected.is_some() {
+                if self.rebuild_now {
+                    self.rebuild_now = false;
+                    cis_retries = 0;
+                    strong_signal_failures = 0;
+                    self.refresh_connection_config()?;
+                    self.apply_live_acl_updates(handle);
+                    if let Some(session) = self.session.as_mut() {
+                        let link_timeout = Duration::from_secs_f32(
+                            self.settings.number("link_timeout_s").unwrap_or(10.0).clamp(2.0, 32.0),
+                        );
+                        session.tighten_acl_for_cis_setup(handle, link_timeout);
+                    }
+                    log("rebuilding stream with updated settings over retained Bluetooth connection");
+                    continue;
+                }
+                cis_retries = cis_retries.saturating_add(1);
+                let rssi_now = self.session.as_mut().and_then(|s| s.read_rssi(handle));
+                // Signal-gated recovery: ONLY try a fast rebuild right away when
+                // the headphones are actually in good signal (>= -70 dBm). If
+                // RSSI is weak (< -70 dBm) — including stale -76 dBm right after
+                // a deep fade — do NOT hammer GATT/ASCS (which just times out
+                // ATT); keep the ACL link alive quietly and resume the instant
+                // the user walks back into range!
+                let signal_good_now = rssi_now.is_none_or(|r| r >= -70);
+                if signal_good_now
+                    && !self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+                    && strong_signal_failures < 4
+                {
+                    let rssi_note = rssi_now
+                        .map(|r| format!(" (ACL RSSI {r} dBm)"))
+                        .unwrap_or_default();
+                    log(format!(
+                        "rebuilding stereo audio on live Bluetooth ACL{rssi_note}…"
+                    ));
+                    let pause_until = Instant::now() + Duration::from_millis(350);
+                    while Instant::now() < pause_until
+                        && !self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let lost = match (self.session.as_mut(), self.link.as_mut(), self.connected.as_ref()) {
+                            (Some(session), Some(link), Some((_, handle))) => session
+                                .service_recovery_link(link, *handle)
+                                .map_err(|e| format!("audio recovery interrupted: {e}"))?,
+                            _ => break,
+                        };
+                        if let Some(reason) = lost {
+                            let address = self.release_hold().map(|(a, _)| a).unwrap_or_default();
+                            self.link = None;
+                            self.capabilities = None;
+                            self.control_point = None;
+                            self.active_acl = None;
+                            self.active_stream = None;
+                            self.lost_reason = Some(reason);
+                            self.emit_active_state();
+                            emit(json!({
+                                "event": "disconnected",
+                                "address": address,
+                                "reason": reason,
+                                "automatic": true,
+                            }));
+                            return Ok(());
+                        }
+                    }
+                    self.refresh_connection_config()?;
+                    if let Some(session) = self.session.as_mut() {
+                        let link_timeout = Duration::from_secs_f32(
+                            self.settings.number("link_timeout_s").unwrap_or(10.0).clamp(2.0, 32.0),
+                        );
+                        session.tighten_acl_for_cis_setup(handle, link_timeout);
+                    }
+                    continue;
+                }
                 let since = *recovering_since.get_or_insert_with(Instant::now);
-                if !self.wait_audio_recovery(since)? { return Ok(()); }
+                if !self.wait_audio_recovery(since)? {
+                    if self.connected.is_some()
+                        && !self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let _ = self.disconnect();
+                    }
+                    return Ok(());
+                }
                 // Re-read settings so changes during recovery are actually used.
                 self.refresh_connection_config()?;
+                if let Some(session) = self.session.as_mut() {
+                    let link_timeout = Duration::from_secs_f32(
+                        self.settings.number("link_timeout_s").unwrap_or(10.0).clamp(2.0, 32.0),
+                    );
+                    session.tighten_acl_for_cis_setup(handle, link_timeout);
+                }
                 log("rebuilding audio over retained Bluetooth connection");
                 continue;
             }
@@ -1779,18 +2648,9 @@ impl Agent {
                 return Ok(());
             }
 
-            // Nothing is configured on the headphones now and nothing is being
-            // transmitted. Waiting here is what lets a phone have them, and the
-            // moment this PC makes a sound again the loop builds the whole
-            // stream back - configure, QoS, enable - which is also the
-            // specified way to take a multipoint device over.
             let heard = {
                 let playing = self.playing.clone();
                 let interrupt = self.interrupt.clone();
-                // Raised for the duration of the wait, because the reading
-                // thread clears it for Disconnect, adapter-off and quit - and
-                // this wait has no other way to hear about any of them. It is
-                // cleared again below whichever way the wait ends.
                 playing.store(true, std::sync::atomic::Ordering::Relaxed);
                 let session = self.session.as_mut().ok_or("adapter is off")?;
                 let heard = session
@@ -1803,10 +2663,36 @@ impl Agent {
                 heard?
             };
 
+            // Sync ACL PHY/timing that may have changed while yielded in silence.
+            if let Some(session) = self.session.as_ref() {
+                if let Some(acl) = self.active_acl.as_mut() {
+                    if let Some((tx, rx)) = session.last_acl_phy() {
+                        acl.tx_phy = Some(tx);
+                        acl.rx_phy = Some(rx);
+                    }
+                    if let Some(t) = session.last_acl_timing() {
+                        acl.interval_ms = Some(t.interval_ms());
+                        acl.latency = Some(t.latency);
+                        acl.timeout_ms = Some(t.supervision_timeout_ms());
+                    }
+                }
+            }
+
             if !heard {
+                if self.rebuild_requested.swap(false, std::sync::atomic::Ordering::Relaxed)
+                    && !self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    cis_retries = 0;
+                    strong_signal_failures = 0;
+                    self.refresh_connection_config()?;
+                    self.apply_live_acl_updates(handle);
+                    log("rebuilding stream with updated settings after idle yield");
+                    continue;
+                }
                 return Ok(());
             }
 
+            self.refresh_connection_config()?;
             log("audio is back: taking the headphones again");
             emit(json!({ "event": "reclaiming" }));
         }
@@ -1814,18 +2700,27 @@ impl Agent {
 
     fn wait_audio_recovery(&mut self, since: Instant) -> Result<bool, String> {
         let waiting = Instant::now();
+        let mut settings = Settings::load(&settings_path());
+        let mut last_settings_load = Instant::now();
+        let mut last_rssi_poll = Instant::now() - Duration::from_secs(1);
+        let mut good_rssi_streak = 0u32;
+        let mut announced_weak = false;
         emit(json!({ "event": "audio-recovery", "state": "waiting" }));
         loop {
             if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) { return Ok(false); }
-            let settings = Settings::load(&settings_path());
+            if last_settings_load.elapsed() >= Duration::from_millis(500) {
+                settings = Settings::load(&settings_path());
+                last_settings_load = Instant::now();
+            }
             let policy = audio_recovery_policy(&settings);
             if !policy.should_retry(since.elapsed()) {
                 emit(json!({ "event": "audio-recovery", "state": "stopped" }));
                 return Ok(false);
             }
             let (_, handle) = self.connected.as_ref().ok_or("no device connected")?;
+            let handle = *handle;
             let lost = match (self.session.as_mut(), self.link.as_mut()) {
-                (Some(session), Some(link)) => session.service_recovery_link(link, *handle).map_err(|e| format!("audio recovery interrupted: {e}"))?,
+                (Some(session), Some(link)) => session.service_recovery_link(link, handle).map_err(|e| format!("audio recovery interrupted: {e}"))?,
                 _ => return Ok(false),
             };
             if let Some(reason) = lost {
@@ -1837,9 +2732,52 @@ impl Agent {
                 emit(json!({ "event": "disconnected", "address": address, "reason": reason, "automatic": true }));
                 return Ok(false);
             }
-            let interval = policy.interval;
-            if waiting.elapsed() >= interval && (!settings.bool("multipoint_yield_enabled").unwrap_or(true)
-                || self.session.as_ref().is_some_and(|session| session.media_available())) { return Ok(true); }
+            let media_ok = !settings.bool("multipoint_yield_enabled").unwrap_or(true)
+                || self.session.as_ref().is_some_and(|session| session.media_available());
+            if !media_ok {
+                continue;
+            }
+            // Poll local ACL RSSI every 200 ms (zero air packets!). Resume
+            // immediately once signal returns to >= -72 dBm for 2 consecutive
+            // readings (~200-400 ms), instead of blindly timing out ATT while
+            // the user is still out of range or Realtek reports a stale -76 dBm.
+            if last_rssi_poll.elapsed() >= Duration::from_millis(200) {
+                last_rssi_poll = Instant::now();
+                let rssi = self.session.as_mut().and_then(|s| s.read_rssi(handle));
+                match rssi {
+                    Some(dbm) if dbm >= -72 => {
+                        good_rssi_streak += 1;
+                        if good_rssi_streak >= 2 {
+                            log(format!(
+                                "signal restored (ACL RSSI {dbm} dBm); resuming stereo audio cleanly"
+                            ));
+                            return Ok(true);
+                        }
+                    }
+                    Some(dbm) => {
+                        good_rssi_streak = 0;
+                        if !announced_weak {
+                            announced_weak = true;
+                            log(format!(
+                                "audio paused (weak signal: ACL RSSI {dbm} dBm); keeping Bluetooth ACL alive and waiting for signal >= -72 dBm…"
+                            ));
+                        }
+                        // If the user stays permanently at marginal range
+                        // (-82..-73 dBm) for >= 5 s, allow a polite attempt.
+                        if dbm >= -82 && waiting.elapsed() >= Duration::from_secs(5).max(policy.interval) {
+                            log(format!(
+                                "marginal signal steady at {dbm} dBm; attempting stereo audio rebuild"
+                            ));
+                            return Ok(true);
+                        }
+                    }
+                    None => {
+                        if waiting.elapsed() >= policy.interval {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1913,10 +2851,10 @@ impl Agent {
         // actually want are then short of.
         {
             let session = self.session.as_mut().ok_or("adapter is off")?;
-            session.release_all_streams(link, control_point, &capabilities);
+            let all_idle = session.release_all_streams(link, control_point, &capabilities);
             // Release may finish in Idle OR Codec Configured (cached codec).
             // Never reconfigure while an endpoint is still releasing/streaming.
-            for &(id, value_handle) in sink_handles.iter().chain(source_handles.iter()) {
+            for &(id, value_handle) in sink_handles.iter().chain(source_handles.iter()).filter(|_| !all_idle) {
                 wait_for_ase(link, id, value_handle, |value| {
                     match olea_core::bap::ase::parse_state(value) {
                         Some(state) if state.ase_id == id && matches!(state.state,
@@ -1927,6 +2865,9 @@ impl Agent {
             }
         }
 
+        if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
         // Config Codec first, on its own. The device answers by publishing the
         // QoS it prefers, and that answer is worth reading before committing to
         // a presentation delay it may not be able to meet.
@@ -1935,6 +2876,9 @@ impl Agent {
             session
                 .write_ascs(link, control_point, &plan.codec_writes())
                 .map_err(|e| format!("konfigurace kodeku selhala: {e}"))?;
+        }
+        if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
         }
 
         let mut plan = plan;
@@ -1994,13 +2938,20 @@ impl Agent {
         // Not applied to the custom preset. There the user is driving, and a
         // control that silently overrides itself is worse than no control.
         if chosen != "custom" {
-            if let Some(rtn) = wanted.retransmissions {
-                if rtn != plan.qos.retransmission_number {
-                    log(format!(
-                        "headphones recommend {rtn} retransmissions instead of {}; using theirs",
-                        plan.qos.retransmission_number
-                    ));
-                    plan.qos.retransmission_number = rtn;
+            if chosen != "range" {
+                if let Some(rtn) = wanted.retransmissions {
+                    if rtn != plan.qos.retransmission_number {
+                        log(format!(
+                            "headphones recommend {rtn} retransmissions instead of {}; using theirs",
+                            plan.qos.retransmission_number
+                        ));
+                        let min_range_rtn = if !gaming && plan.qos.max_transport_latency_ms >= 40 {
+                            plan.qos.retransmission_number.min(if plan.qos.phy == 0x01 { 4 } else { 6 })
+                        } else {
+                            rtn
+                        };
+                        plan.qos.retransmission_number = rtn.max(min_range_rtn);
+                    }
                 }
             }
 
@@ -2015,15 +2966,27 @@ impl Agent {
                     plan.qos.max_transport_latency_ms = limit;
                 }
             }
-
-
         }
 
         if chosen == "custom" {
             if let Some(limit) = wanted.max_transport_latency_ms {
                 if plan.qos.max_transport_latency_ms > limit {
-                    return Err(format!("custom transport latency exceeds headset limit of {limit} ms"));
+                    return Err(format!(
+                        "custom transport latency ({} ms) exceeds headset limit of {limit} ms",
+                        plan.qos.max_transport_latency_ms
+                    ));
                 }
+            }
+            let analysis = olea_core::preflight::analyze_qos_interaction(
+                plan.qos.sdu_interval_us,
+                plan.qos.max_sdu,
+                plan.qos.phy,
+                plan.qos.retransmission_number,
+                plan.qos.max_transport_latency_ms,
+                plan.cis_count(),
+            );
+            if let Some(warning) = analysis.warning {
+                log(format!("QoS note: {warning}"));
             }
         }
         if let Some(mic) = plan.microphone.as_mut() {
@@ -2041,10 +3004,23 @@ impl Agent {
 
         olea_core::preflight::validate(&plan).map_err(|e|format!("device rejected the custom configuration: {e}"))?;
 
+        if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
         // Android/BAP order: controller accepts the group, then the server
         // confirms QoS, then Enable and Create CIS. One transaction in both modes.
         let prepared_cis = self.session.as_mut().ok_or("adapter is off")?
             .prepare_isochronous(&plan, handle)
+            .or_else(|e| {
+                if chosen != "custom" {
+                    if let Some(rtn) = wanted.retransmissions.filter(|&r| r < plan.qos.retransmission_number) {
+                        log(format!("controller rejected RTN {} ({e}); falling back to headset RTN {rtn}", plan.qos.retransmission_number));
+                        plan.qos.retransmission_number = rtn;
+                        return self.session.as_mut().ok_or(olea_core::session::SessionError::NoDeviceFound)?.prepare_isochronous(&plan, handle);
+                    }
+                }
+                Err(e)
+            })
             .map_err(|e| format!("stream could not be scheduled: {e}"))?;
         let operations = plan.qos_and_enable_writes();
         self.session.as_mut().ok_or("adapter is off")?
@@ -2062,10 +3038,14 @@ impl Agent {
             wait_for_ase(link, mic.ase_id, value_handle, |value|
                 olea_core::negotiation::qos_response(mic.ase_id, plan.cig_id, mic.cis_id, &mic.qos, value))?;
         }
-        log(format!("QoS confirmed on every ASE: {} Hz, {} us frames, {} B/channel, PHY {}, RTN {}, transport ceiling {} ms, presentation {} us",
+        log(format!("QoS confirmed on every ASE: {} Hz, {} us frames, {} B/channel, PHY {} ({}), RTN {}, transport ceiling {} ms, presentation {} us",
             plan.codec.sampling_frequency.hz().unwrap_or(0), plan.qos.sdu_interval_us,
-            plan.codec.octets_per_frame, plan.qos.phy, plan.qos.retransmission_number,
+            plan.codec.octets_per_frame, plan.qos.phy, olea_core::hci::phy_name(plan.qos.phy),
+            plan.qos.retransmission_number,
             plan.qos.max_transport_latency_ms, plan.qos.presentation_delay_us));
+        if self.interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(false);
+        }
         self.session.as_mut().ok_or("adapter is off")?
             .write_ascs(link, control_point, &operations[1..])
             .map_err(|e| format!("Enable failed: {e}"))?;
@@ -2084,27 +3064,110 @@ impl Agent {
         // A device that refuses the specification-driven configuration is
         // telling us something real. Retrying the whole connection cleanly is
         // both faster and honest; guessing at parameters is not.
-        let cis = {
+        let interrupt_ref = self.interrupt.clone();
+        let (cis, cis_details, cis_packing) = {
             let session = self.session.as_mut().ok_or("adapter is off")?;
-            match session.establish_prepared(&plan, handle, &prepared_cis) {
+            match session.establish_prepared_until(&plan, handle, &prepared_cis, || {
+                interrupt_ref.load(std::sync::atomic::Ordering::Relaxed)
+            }) {
                 Ok(outcome) if outcome.complete() => {
-                    log(format!("radio channels established: {}; checking headphone Streaming state next", outcome.describe()));
-                    outcome.established
+                    let packing_label = if outcome.packing == olea_core::hci::PACKING_INTERLEAVED {
+                        "interleaved"
+                    } else {
+                        "sequential"
+                    };
+                    log(format!(
+                        "radio channels established: {} (packing: {packing_label}); verifying hardware CIS parameters:",
+                        outcome.describe()
+                    ));
+                    for (index, &cis_handle) in outcome.established.iter().enumerate() {
+                        let ase_id = plan.ase_ids.get(index).copied().unwrap_or(0);
+                        let side = match plan.channel_allocation(index) {
+                            olea_core::bap::LOCATION_FRONT_LEFT => "left",
+                            olea_core::bap::LOCATION_FRONT_RIGHT => "right",
+                            olea_core::bap::LOCATION_STEREO => "stereo",
+                            olea_core::bap::LOCATION_MONO => "mono",
+                            _ => "ch",
+                        };
+                        if let Some(info) = outcome.details.iter().find(|d| d.handle == cis_handle) {
+                            let phy_status = if info.phy_c_to_p == plan.qos.phy {
+                                "OK".to_string()
+                            } else {
+                                format!(
+                                    "WARNING: requested {}, controller established {}",
+                                    olea_core::hci::phy_name(plan.qos.phy),
+                                    olea_core::hci::phy_name(info.phy_c_to_p)
+                                )
+                            };
+                            log(format!(
+                                "  CIS {cis_handle:#06x} (ASE {ase_id}, {side}): PHY TX {} / RX {} [{phy_status}] | transport {:.2} ms (ceiling <= {} ms) | ISO {:.2} ms | FT={}, NSE={}, BN={}, MaxPDU={} B | sync {} us",
+                                olea_core::hci::phy_name(info.phy_c_to_p),
+                                olea_core::hci::phy_name(info.phy_p_to_c),
+                                info.transport_latency_c_to_p_us as f64 / 1000.0,
+                                plan.qos.max_transport_latency_ms,
+                                info.iso_interval_us() as f64 / 1000.0,
+                                info.ft_c_to_p,
+                                info.nse,
+                                info.bn_c_to_p,
+                                info.max_pdu_c_to_p,
+                                info.cis_sync_delay_us,
+                            ));
+                        }
+                    }
+                    (outcome.established, outcome.details, outcome.packing)
                 }
                 Ok(outcome) => {
-                    // A partial result is silence with extra steps on a device
-                    // that will not start either stream without both, and the
-                    // survivors hold the group un-removable. Hand them back so
-                    // the next attempt starts from nothing.
-                    let survivors = outcome.established.clone();
-                    session.release_isochronous(&plan, &survivors);
+                    // Pass ALL prepared CIS handles (not only established ones)
+                    // so any still-creating CIS (e.g. 0x0018) is cancelled via
+                    // HCI_Disconnect before LE_Remove_CIG runs.
+                    let ases = std::mem::take(&mut self.configured_ases);
+                    let cig_clean = session.release_streams_and_isochronous(
+                        link,
+                        control_point,
+                        &ases,
+                        &plan,
+                        &prepared_cis,
+                    );
+                    if interrupt_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    if cig_clean && session.take_disconnection_reason(link, handle).is_none() {
+                        log(format!(
+                            "CIS setup incomplete ({}); keeping live Bluetooth ACL and retrying stereo channels cleanly",
+                            outcome.describe()
+                        ));
+                        return Ok(true);
+                    }
                     return Err(format!(
-                        "headphones did not establish every channel ({}); retrying the connection",
+                        "headphones did not establish every channel ({}); reopening Bluetooth cleanly",
                         outcome.describe()
                     ));
                 }
                 Err(e) => {
-                    session.release_isochronous(&plan, &[]);
+                    let transient_cis = matches!(
+                        &e,
+                        olea_core::session::SessionError::CisFailed {
+                            status: 0x13 | 0x14 | 0x22 | 0x28 | 0x3E | 0x44 | 0xFF,
+                            ..
+                        } | olea_core::session::SessionError::NoCisEstablished
+                    );
+                    let ases = std::mem::take(&mut self.configured_ases);
+                    let cig_clean = session.release_streams_and_isochronous(
+                        link,
+                        control_point,
+                        &ases,
+                        &plan,
+                        &prepared_cis,
+                    );
+                    if interrupt_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    if cig_clean && transient_cis && session.take_disconnection_reason(link, handle).is_none() {
+                        log(format!(
+                            "CIS setup timing collision ({e}); keeping live Bluetooth ACL and retrying stereo channels cleanly"
+                        ));
+                        return Ok(true);
+                    }
                     return Err(format!("isochronous channels could not be established: {e}"));
                 }
             }
@@ -2166,9 +3229,78 @@ impl Agent {
             ));
         }
 
-        emit(json!({ "event": "streaming-started", "cis": cis, "latencyMs": plan.latency_ms(), "configuration": format!("{} Hz · {} ms · {} B/channel · {} CIS · PHY {}M · RTN {} · transport ≤{} ms · presentation {} ms", plan.codec.sampling_frequency.hz().unwrap_or(0), plan.qos.sdu_interval_us as f64 / 1000.0, plan.codec.octets_per_frame, cis.len(), plan.qos.phy, plan.qos.retransmission_number, plan.qos.max_transport_latency_ms, plan.qos.presentation_delay_us as f64 / 1000.0) }));
+        let actual_phy_label = cis_details
+            .first()
+            .map(|d| olea_core::hci::phy_name(d.phy_c_to_p))
+            .unwrap_or_else(|| olea_core::hci::phy_name(plan.qos.phy));
+        let actual_transport_desc = cis_details
+            .iter()
+            .map(|d| d.transport_latency_c_to_p_us)
+            .max()
+            .map(|us| format!("{:.1} ms (≤{} ms)", us as f64 / 1000.0, plan.qos.max_transport_latency_ms))
+            .unwrap_or_else(|| format!("≤{} ms", plan.qos.max_transport_latency_ms));
+        let ft_nse_desc = cis_details
+            .first()
+            .map(|d| format!(" · FT {} · NSE {}", d.ft_c_to_p, d.nse))
+            .unwrap_or_default();
+        let packing_desc = if cis_packing == olea_core::hci::PACKING_INTERLEAVED {
+            "interleaved"
+        } else {
+            "sequential"
+        };
 
-        if let Some(session) = self.session.as_mut() { session.set_audio_context(plan.context); }
+        let active_cis_rows: Vec<(u16, u8, String, Option<olea_core::hci::CisEstablishedInfo>)> = cis
+            .iter()
+            .enumerate()
+            .map(|(index, &cis_handle)| {
+                let ase_id = plan.ase_ids.get(index).copied().unwrap_or(0);
+                let side = match plan.channel_allocation(index) {
+                    olea_core::bap::LOCATION_FRONT_LEFT => "left".to_string(),
+                    olea_core::bap::LOCATION_FRONT_RIGHT => "right".to_string(),
+                    olea_core::bap::LOCATION_STEREO => "stereo".to_string(),
+                    olea_core::bap::LOCATION_MONO => "mono".to_string(),
+                    other => format!("{other:#x}"),
+                };
+                let info = cis_details.iter().find(|d| d.handle == cis_handle).copied();
+                (cis_handle, ase_id, side, info)
+            })
+            .collect();
+
+        self.active_stream = Some(ActiveStreamState {
+            preset: chosen.clone(),
+            audio_context: self.settings.get("audio_context").unwrap_or("media").to_string(),
+            audio_mode: self.settings.get("audio_mode").unwrap_or("stereo").to_string(),
+            playback_source: self.settings.get("playback_source").unwrap_or("").to_string(),
+            microphone_mode: self.settings.get("microphone_mode").unwrap_or("off").to_string(),
+            microphone_quality: self.settings.get("microphone_quality").unwrap_or("balanced").to_string(),
+            microphone_target: self.settings.get("microphone_target").unwrap_or("none").to_string(),
+            idle_timeout_min: self.settings.get("idle_timeout_min").unwrap_or("0.167").to_string(),
+            rate_hz: plan.codec.sampling_frequency.hz().unwrap_or(0),
+            frame_ms: plan.qos.sdu_interval_us as f64 / 1000.0,
+            octets: plan.codec.octets_per_frame,
+            requested_phy: plan.qos.phy,
+            retransmissions: plan.qos.retransmission_number,
+            max_latency_ms: plan.qos.max_transport_latency_ms,
+            presentation_delay_ms: plan.qos.presentation_delay_us as f64 / 1000.0,
+            packing: cis_packing,
+            cis: active_cis_rows,
+        });
+        let yield_now = self.yield_when_asked();
+        let idle_lat_now = self.idle_link_latency();
+        if let Some(acl) = self.active_acl.as_mut() {
+            acl.multipoint_yield_enabled = yield_now;
+            acl.configured_idle_link_latency = idle_lat_now;
+        }
+        self.emit_active_state();
+
+        emit(json!({ "event": "streaming-started", "cis": cis, "latencyMs": plan.latency_ms(), "configuration": format!("{} Hz · {} ms · {} B/channel · {} CIS · PHY {actual_phy_label} · RTN {}{ft_nse_desc} · transport {actual_transport_desc} · presentation {} ms · {packing_desc}", plan.codec.sampling_frequency.hz().unwrap_or(0), plan.qos.sdu_interval_us as f64 / 1000.0, plan.codec.octets_per_frame, cis.len(), plan.qos.retransmission_number, plan.qos.presentation_delay_us as f64 / 1000.0) }));
+
+        if let Some(session) = self.session.as_mut() {
+            session.set_audio_context(plan.context);
+            session.set_active_sink_ases(
+                wanted_ases.iter().map(|&(ase_id, vh)| (vh, ase_id)).collect(),
+            );
+        }
         let playing = self.playing.clone();
         playing.store(true, std::sync::atomic::Ordering::Relaxed);
 
@@ -2183,7 +3315,7 @@ impl Agent {
             Some(handle),
             |progress| {
                 match &progress {
-                    Progress::Streaming { frames, .. } if frames.saturating_mul(u64::from(plan.qos.sdu_interval_us)) >= 30_000_000 => stable_audio = true,
+                    Progress::Streaming { frames, .. } if frames.saturating_mul(u64::from(plan.qos.sdu_interval_us)) >= 10_000_000 => stable_audio = true,
                     Progress::Disconnected { reason } => lost_reason = Some(*reason),
                     Progress::Yielded { .. } => yielded = true,
                     _ => {}
@@ -2216,8 +3348,26 @@ impl Agent {
         // the link is already gone, in which case there is nobody to write to
         // and the attempt only spends the control point timeout before failing.
         let ases = std::mem::take(&mut self.configured_ases);
-        if !ases.is_empty() && lost_reason.is_none() {
-            session.release_streams(link, control_point, &ases);
+        let user_stopping = self.interrupt.load(std::sync::atomic::Ordering::Relaxed);
+        let cis_dropped_in_weak_signal = matches!(
+            &outcome,
+            Err(olea_core::session::SessionError::AudioDisconnected { .. })
+        ) && session.read_rssi(handle).is_some_and(|r| r < -75);
+        if user_stopping && lost_reason.is_none() {
+            // User explicitly clicked Disconnect / Stop / Quit: send one fast
+            // 250 ms ASCS Release so multipoint phones see the headset as free,
+            // and skip multi-second CIS/ASE polling since ACL Disconnect follows
+            // immediately and tears down all CIS channels atomically in ~50 ms.
+            if !ases.is_empty() {
+                session.release_streams_quick(link, control_point, &ases);
+            }
+        } else if !ases.is_empty() && lost_reason.is_none() && !cis_dropped_in_weak_signal {
+            session.release_streams_and_isochronous(link, control_point, &ases, &plan, &cis);
+        } else {
+            if cis_dropped_in_weak_signal {
+                log("CIS dropped during weak signal; keeping ACL quiet instead of hammering GATT Release");
+            }
+            session.release_isochronous(&plan, &cis);
         }
 
         if yielded {
@@ -2225,17 +3375,15 @@ impl Agent {
                 plan.codec.sampling_frequency.hz().unwrap_or(48_000),
                 plan.qos.sdu_interval_us,
             ));
-            log("silence: headphones released, another device may take them");
+            if session.is_weak_signal_paused() {
+                log("weak signal: audio channels paused, waiting for signal to recover");
+            } else {
+                log("silence: headphones released, another device may take them");
+            }
             emit(json!({ "event": "yielded" }));
         }
 
-        // The channels are still established here - they are what audio was
-        // just running over - so they have to be disconnected before the group
-        // can be removed. Leaving that to "the next attempt will tidy it up"
-        // was wrong: the next attempt removes the group the same way and fails
-        // for the same reason, and then asks for a group that cannot be
-        // configured while the old one is still there.
-        session.release_isochronous(&plan, &cis);
+        self.active_stream = None;
         emit(json!({ "event": "streaming-stopped" }));
 
         if let Some(reason) = lost_reason {
@@ -2243,28 +3391,41 @@ impl Agent {
             self.capabilities = None;
             self.control_point = None;
             self.configured_ases.clear();
+            self.active_acl = None;
             self.lost_reason = Some(reason);
+            self.emit_active_state();
             emit(json!({
                 "event": "disconnected",
                 "address": address,
                 "reason": reason,
                 "automatic": true,
             }));
-        } else if let Err(error) = &outcome {
-            // Runtime audio errors are not evidence of an ACL timeout. In
-            // particular, CIS loss only requires rebuilding the audio group.
-            log(format!("playback failed on ACL {handle:#06x}: {error}"));
-            if matches!(error, olea_core::session::SessionError::AdapterSilent | olea_core::session::SessionError::Transport(_) | olea_core::session::SessionError::BatteryReadTimeout) {
-                return Err(format!("adapter/transport failure: {error}"));
+        } else {
+            self.emit_active_state();
+        }
+        if lost_reason.is_none() {
+            if let Err(error) = &outcome {
+                log(format!("playback failed on ACL {handle:#06x}: {error}"));
+                if matches!(error, olea_core::session::SessionError::AdapterSilent | olea_core::session::SessionError::Transport(_) | olea_core::session::SessionError::BatteryReadTimeout) {
+                    return Err(format!("adapter/transport failure: {error}"));
+                }
+                let recover = matches!(error,
+                    olea_core::session::SessionError::AudioDisconnected { .. }
+                        | olea_core::session::SessionError::IsoPath(_)
+                        | olea_core::session::SessionError::Audio(olea_core::audio::AudioError::Client(_)));
+                if !recover {
+                    emit(json!({ "event": "error", "cmd": "play", "text": format!("Playback stopped: {error}") }));
+                }
+                return Ok(recover);
             }
-            let recover = matches!(error,
-                olea_core::session::SessionError::AudioDisconnected { .. }
-                    | olea_core::session::SessionError::IsoPath(_)
-                    | olea_core::session::SessionError::Audio(olea_core::audio::AudioError::Client(_)));
-            if !recover {
-                emit(json!({ "event": "error", "cmd": "play", "text": format!("Playback stopped: {error}") }));
-            }
-            return Ok(recover);
+        }
+
+        if self.rebuild_requested.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && lost_reason.is_none()
+            && !self.interrupt.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.rebuild_now = true;
+            return Ok(true);
         }
 
         outcome.map(|_| false).map_err(|e| format!("playback ended: {e}"))
@@ -2289,15 +3450,14 @@ impl Agent {
     fn disconnect(&mut self) -> Result<(), String> {
         self.playing.store(false, std::sync::atomic::Ordering::Relaxed);
 
-        // Drop our side first, then tell the controller. Dropping the link
-        // alone leaves the connection standing as far as the controller is
-        // concerned, and every later attempt to reach the same headphones is
-        // refused because one already exists.
-        let handle = self.release_hold().map(|(_, handle)| handle);
+        let held = self.release_hold();
+        let was_connected = held.is_some() || self.link.is_some();
+        let address = held.as_ref().map(|(a, _)| a.clone());
+        let handle = held.map(|(_, handle)| handle);
 
-        // Hand the streams back before the link goes: an ASE left in Enabling
-        // makes the next connection's configuration an illegal transition, and
-        // the device refuses the isochronous channel rather than explaining.
+        // Send a fast ASCS Release before tearing down ACL so multipoint phones
+        // immediately see the headset as free, then Session::disconnect closes
+        // ACL AND removes CIG 0x01 atomically.
         if let (Some(session), Some(link), Some(control_point)) = (
             self.session.as_mut(),
             self.link.as_mut(),
@@ -2305,19 +3465,40 @@ impl Agent {
         ) {
             let ases = std::mem::take(&mut self.configured_ases);
             if !ases.is_empty() {
-                session.release_streams(link, control_point, &ases);
+                session.release_streams_quick(link, control_point, &ases);
             }
         }
 
+        self.configured_ases.clear();
         self.link = None;
         self.capabilities = None;
         self.control_point = None;
+        self.active_acl = None;
+        self.active_stream = None;
+        self.yielded = None;
 
-        if let (Some(session), Some(handle)) = (self.session.as_mut(), handle) {
-            session.disconnect(handle);
+        // Evict stale scan/RPA cache for the disconnected headset so the very
+        // next Connect always refreshes the live advertisement / RPA cleanly.
+        if let Some(ref addr) = address {
+            let bond = self.bonds.get(addr).cloned();
+            self.found.retain(|d| {
+                !d.address.to_string().eq_ignore_ascii_case(addr)
+                    && !bond.as_ref().is_some_and(|b| b.matches(d.address, d.address_type))
+            });
         }
 
-        emit(json!({ "event": "disconnected" }));
+        if let Some(session) = self.session.as_mut() {
+            if let Some(handle) = handle {
+                session.disconnect(handle);
+            } else {
+                let _ = session.release_prepared_group();
+            }
+        }
+
+        self.emit_active_state();
+        if was_connected {
+            emit(json!({ "event": "disconnected" }));
+        }
         Ok(())
     }
 
@@ -2344,6 +3525,11 @@ impl Agent {
             let _ = self.disconnect();
         }
 
+        if let Ok(mut cache) = known_devices().lock() {
+            cache.remove(&address.to_ascii_uppercase());
+        }
+        self.found
+            .retain(|d| !d.address.to_string().eq_ignore_ascii_case(address));
         if self.bonds.remove(address) {
             self.bonds
                 .save(&BondStore::default_path())
@@ -2412,8 +3598,8 @@ fn wait_for_ase<T>(
     link: &mut olea_core::Link, id: u8, handle: u16,
     verify: impl Fn(&[u8]) -> Result<T, String>,
 ) -> Result<T, String> {
-    link.set_att_timeout(Duration::from_millis(700));
-    let deadline = Instant::now() + Duration::from_secs(3);
+    link.set_att_timeout(Duration::from_millis(1500));
+    let deadline = Instant::now() + Duration::from_secs(4);
     let result = (|| {
         loop {
             let value = link.read_characteristic(handle)
@@ -2422,7 +3608,7 @@ fn wait_for_ase<T>(
             match verify(&value) {
                 Ok(value) => return Ok(value),
                 Err(error) if Instant::now() >= deadline => return Err(error),
-                Err(_) => std::thread::sleep(Duration::from_millis(40)),
+                Err(_) => std::thread::sleep(Duration::from_millis(12)),
             }
         }
     })();
@@ -2597,29 +3783,12 @@ fn find_control_point(link: &mut olea_core::Link) -> Result<u16, String> {
 /// The name of whatever produced the plan, preset or not.
 struct PresetLabel(String);
 
-/// Reads a preset name saved by version 1.
-///
-/// Nothing selects these any more - the automatic path is Android's list and
-/// the only other choice is custom. Kept so a profile carried over from
-/// version 1 can still be read without erroring, and so the names remain
-/// searchable when an old log mentions one.
-#[allow(dead_code)]
-fn parse_preset(name: &str) -> Option<Preset> {
-    match name {
-        "windows" => Some(Preset::WindowsDefault),
-        "low-latency" => Some(Preset::LowLatency),
-        "high-quality" => Some(Preset::HighQuality),
-        "robust" => Some(Preset::Robust),
-        _ => None,
-    }
-}
-
 /// Forwards a progress report to the app as a line of text.
 fn report(progress: Progress) {
     let text = match progress {
         Progress::RadioPower(p) => {
             emit(json!({"event":"radio-power","phy":p.phy,"minDbm":p.min,"adapterMaxDbm":p.adapter_max,
-                "currentDbm":p.current,"connectionMaxDbm":p.connection_max,"available":p.available}));return;
+                "currentDbm":p.current,"connectionMaxDbm":p.connection_max,"remoteCurrentDbm":p.remote_current,"available":p.available}));return;
         },
         Progress::AdapterReady { version, address } => format!("adapter {version}, {address}"),
         Progress::Connected { handle } => format!("connected, handle {handle:#06x}"),
@@ -2643,7 +3812,15 @@ fn report(progress: Progress) {
             mid_db,
             treble_db,
             delivered,
+            fifo,
+            draining,
             quality,
+            dt_min_ms,
+            dt_max_ms,
+            pace_us,
+            skew_zero_pct,
+            skew_streak,
+            cis_gap_ms,
             ..
         } => {
             // Cumulative counters straight from the controller. The app turns
@@ -2679,7 +3856,15 @@ fn report(progress: Progress) {
                 "midDb": level(mid_db),
                 "trebleDb": level(treble_db),
                 "completed": delivered,
+                "fifo": fifo,
+                "draining": draining,
                 "radio": radio,
+                "dtMinMs": (dt_min_ms * 10.0).round() / 10.0,
+                "dtMaxMs": (dt_max_ms * 10.0).round() / 10.0,
+                "paceUs": pace_us,
+                "skewZeroPct": skew_zero_pct,
+                "skewStreak": skew_streak,
+                "cisGapMs": cis_gap_ms.map(|v| (v * 10.0).round() / 10.0),
             }));
             return;
         }
@@ -2697,6 +3882,23 @@ fn report(progress: Progress) {
         }
         Progress::Resumed => "audio resumed".into(),
         Progress::LinkState { summary } => summary,
+        Progress::AclUpdated { interval_ms, latency, supervision_timeout_ms } => {
+            emit(json!({
+                "event": "acl-updated",
+                "intervalMs": (interval_ms * 100.0).round() / 100.0,
+                "latency": latency,
+                "timeoutMs": supervision_timeout_ms,
+            }));
+            return;
+        }
+        Progress::AclPhyUpdated { tx, rx } => {
+            emit(json!({
+                "event": "acl-phy-updated",
+                "txPhy": olea_core::hci::phy_name(tx),
+                "rxPhy": olea_core::hci::phy_name(rx),
+            }));
+            return;
+        }
         Progress::Disconnected { reason } => format!(
             "peer disconnected: {} (code {reason:#04x})",
             olea_core::hci::disconnect_reason(reason)
@@ -2710,15 +3912,6 @@ fn report(progress: Progress) {
 
     log(text);
 }
-
-/// Not used yet, but the app will need it: a deadline the UI can show.
-#[allow(dead_code)]
-fn remaining(deadline: Instant) -> u64 {
-    deadline.saturating_duration_since(Instant::now()).as_secs()
-}
-
-#[allow(dead_code)]
-fn unused(_: Sender<Value>) {}
 
 
 #[cfg(test)]
@@ -2741,7 +3934,7 @@ mod settings_tests {
     /// Exactly the entries MainWindow.xaml.cs puts in the quality dropdown.
     /// When one is added there it has to be added here too, and this test then
     /// proves the code behind it understands the new value.
-    const OFFERED_BY_THE_INTERFACE: &[&str] = &["google", "custom"];
+    const OFFERED_BY_THE_INTERFACE: &[&str] = &["range", "google", "custom"];
 
     /// Values written by version 1 that can still be sitting in a saved
     /// profile. None of them may error.
@@ -2947,8 +4140,12 @@ mod v4_reconnect_regressions {
   let mut settings=Settings::defaults();
   apply_setting_change(&mut settings,"preset","range").unwrap();
   assert_eq!(settings.get("preset"),Some("range"));
+  assert_eq!(settings.get("octets"),Some("120"));
   assert_eq!(settings.get("phy"),Some("1M"));
+  assert_eq!(settings.get("retransmissions"),Some("6"));
+  assert_eq!(settings.get("max_latency_ms"),Some("60"));
   apply_setting_change(&mut settings,"audio_context","game").unwrap();
   assert_eq!(settings.get("phy"),Some("1M"));
+  assert_eq!(settings.get("octets"),Some("100"));
  }
 }

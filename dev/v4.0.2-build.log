@@ -1,0 +1,108 @@
+=== core (OpenLEAudio Client) ===
+   Compiling olea-core v4.0.2 (X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core)
+warning: linker stdout: Vytváří se knihovna X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\release\deps\OpenLEAudio_Client.lib a objekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\release\deps\OpenLEAudio_Client.exp.
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `olea-core` (bin "OpenLEAudio_Client") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 12.28s
+
+=== application (WinUI 3) ===
+  Zjišťují se projekty, které se mají obnovit...
+X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\OpenLEAudio.csproj : warning NU1900: Při získávání dat o ohrožení zabezpečení balíčku došlo k chybě: Nepovedlo se načíst index služby pro zdroj https://api.nuget.org/v3/index.json.
+  Obnovil se projekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\OpenLEAudio.csproj (v 5,77 s).
+X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\OpenLEAudio.csproj : warning NU1900: Při získávání dat o ohrožení zabezpečení balíčku došlo k chybě: Nepovedlo se načíst index služby pro zdroj https://api.nuget.org/v3/index.json.
+  OpenLEAudio -> X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\OpenLEAudio4.dll
+
+Vytváření sestavení bylo úspěšně dokončeno.
+
+X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\OpenLEAudio.csproj : warning NU1900: Při získávání dat o ohrožení zabezpečení balíčku došlo k chybě: Nepovedlo se načíst index služby pro zdroj https://api.nuget.org/v3/index.json.
+X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\OpenLEAudio.csproj : warning NU1900: Při získávání dat o ohrožení zabezpečení balíčku došlo k chybě: Nepovedlo se načíst index služby pro zdroj https://api.nuget.org/v3/index.json.
+    2 upozornění
+    Počet chyb: 0
+
+Uplynulý čas 00:00:45.14
+
+  Zjišťují se projekty, které se mají obnovit...
+X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\OpenLEAudio.csproj : warning NU1900: Při získávání dat o ohrožení zabezpečení balíčku došlo k chybě: Nepovedlo se načíst index služby pro zdroj https://api.nuget.org/v3/index.json.
+  Všechny projekty jsou v aktuálním stavu pro obnovení.
+X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\OpenLEAudio.csproj : warning NU1900: Při získávání dat o ohrožení zabezpečení balíčku došlo k chybě: Nepovedlo se načíst index služby pro zdroj https://api.nuget.org/v3/index.json.
+  OpenLEAudio -> X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\app\OpenLEAudio\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\OpenLEAudio4.dll
+  OpenLEAudio -> X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\.publish-staging\
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\Microsoft.InteractiveExperien
+ces.Projection.dll: Přístup k cestě Microsoft.InteractiveExperiences.Projection.dll byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (Microsoft.Inter....Projection.dll:FileInfo) [Remove-Item], Unauthoriz 
+   edAccessException
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\Microsoft.Windows.SDK.NET.dll
+: Přístup k cestě Microsoft.Windows.SDK.NET.dll byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (Microsoft.Windows.SDK.NET.dll:FileInfo) [Remove-Item], UnauthorizedAc 
+   cessException
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\Microsoft.WindowsAppRuntime.B
+ootstrap.dll: Přístup k cestě Microsoft.WindowsAppRuntime.Bootstrap.dll byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (Microsoft.Windo...e.Bootstrap.dll:FileInfo) [Remove-Item], Unauthoriz 
+   edAccessException
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\Microsoft.WindowsAppRuntime.B
+ootstrap.Net.dll: Přístup k cestě Microsoft.WindowsAppRuntime.Bootstrap.Net.dll byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (Microsoft.Windo...otstrap.Net.dll:FileInfo) [Remove-Item], Unauthoriz 
+   edAccessException
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\Microsoft.WinUI.dll: Přístup 
+k cestě Microsoft.WinUI.dll byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (Microsoft.WinUI.dll:FileInfo) [Remove-Item], UnauthorizedAccessExcept 
+   ion
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\OpenLEAudio4.Client.exe: Přís
+tup k cestě OpenLEAudio4.Client.exe byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (OpenLEAudio4.Client.exe:FileInfo) [Remove-Item], UnauthorizedAccessEx 
+   ception
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\OpenLEAudio4.dll: Přístup k c
+estě OpenLEAudio4.dll byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (OpenLEAudio4.dll:FileInfo) [Remove-Item], UnauthorizedAccessException
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\OpenLEAudio4.exe: Přístup k c
+estě OpenLEAudio4.exe byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (OpenLEAudio4.exe:FileInfo) [Remove-Item], UnauthorizedAccessException
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4\WinRT.Runtime.dll: Přístup k 
+cestě WinRT.Runtime.dll byl odepřen.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : PermissionDenied: (WinRT.Runtime.dll:FileInfo) [Remove-Item], UnauthorizedAccessExceptio 
+   n
+    + FullyQualifiedErrorId : RemoveFileSystemItemUnAuthorizedAccess,Microsoft.PowerShell.Commands.RemoveItemCommand
+Remove-Item : Cannot remove item X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\release\OpenLEAudio4: Adresář není prázdný.
+At line:1 char:491
++ ... h $target) { Remove-Item -LiteralPath $target -Recurse -Force }; Move ...
++                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : WriteError: (X:\_BACKUP\_KÓD...se\OpenLEAudio4:DirectoryInfo) [Remove-Item], IOException
+    + FullyQualifiedErrorId : RemoveFileSystemItemIOError,Microsoft.PowerShell.Commands.RemoveItemCommand
+Build complete. Run "..\release\START OpenLEAudio 4.bat".

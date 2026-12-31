@@ -7,7 +7,7 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d"
-    Title="OpenLEAudio 4">
+    Title="OpenLEAudio 7 (v7.2.0)">
 
     <Window.SystemBackdrop>
         <MicaBackdrop />
@@ -224,12 +224,22 @@
             <Grid x:Name="DevicesPage" RowDefinitions="Auto,Auto,Auto,*,Auto" Padding="32,20,32,20"
                   RowSpacing="16" MaxWidth="1500" HorizontalAlignment="Stretch">
 
-                <StackPanel Grid.Row="0" Spacing="2">
-                    <TextBlock Text="Bluetooth and devices" FontSize="26" FontWeight="SemiBold" />
-                    <TextBlock x:Name="AdapterDetail" Text="Starting..."
-                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                               FontSize="12" />
-                </StackPanel>
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                    <StackPanel Grid.Column="0" Spacing="2">
+                        <TextBlock Text="Bluetooth and devices" FontSize="26" FontWeight="SemiBold" />
+                        <TextBlock x:Name="AdapterDetail" Text="Starting..."
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   FontSize="12" />
+                    </StackPanel>
+                    <Button x:Name="QuitAppButton" Grid.Column="1" VerticalAlignment="Center"
+                            Click="QuitAppClicked"
+                            ToolTipService.ToolTip="Disconnect headphones, turn off Bluetooth stack, and close the app completely (not to background).">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE7E8;" FontSize="14" />
+                            <TextBlock Text="Disconnect &amp; quit" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </Grid>
 
                 <!-- What is standing in the way, if anything. Above the radio
                      switch on purpose: every problem it reports is a reason the
@@ -282,29 +292,29 @@
                                     <DataTemplate x:DataType="local:DeviceRow">
                                         <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto,Auto"
                                               ColumnSpacing="14" Padding="8,10">
-                                            <FontIcon Grid.Column="0" Glyph="{x:Bind Glyph}"
+                                            <FontIcon Grid.Column="0" Glyph="{x:Bind Glyph, Mode=OneWay}"
                                                       FontSize="20" VerticalAlignment="Center" />
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center"
                                                         Spacing="2">
-                                                <TextBlock Text="{x:Bind Name}" FontSize="14" />
-                                                <TextBlock Text="{x:Bind Detail}" FontSize="12"
+                                                <TextBlock Text="{x:Bind Name, Mode=OneWay}" FontSize="14" />
+                                                <TextBlock Text="{x:Bind Detail, Mode=OneWay}" FontSize="12"
                                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                             </StackPanel>
-                                            <Border Grid.Column="2" Visibility="{x:Bind BadgeVisibility}"
+                                            <Border Grid.Column="2" Visibility="{x:Bind BadgeVisibility, Mode=OneWay}"
                                                     Background="{ThemeResource AccentFillColorDefaultBrush}"
                                                     CornerRadius="4" Padding="8,2"
                                                     VerticalAlignment="Center">
-                                                <TextBlock Text="{x:Bind Badge}" FontSize="11"
+                                                <TextBlock Text="{x:Bind Badge, Mode=OneWay}" FontSize="11"
                                                            Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
                                             </Border>
-                                            <Button Grid.Column="3" Content="{x:Bind ActionLabel}"
+                                            <Button Grid.Column="3" Content="{x:Bind ActionLabel, Mode=OneWay}"
                                                     Tag="{x:Bind Address}" Click="ConnectClicked"
                                                     MinWidth="92" VerticalAlignment="Center" />
-                                            <Button Grid.Column="4" Content="{x:Bind UnpairLabel}"
-                                                    Tag="{x:Bind Address}" Click="ForgetClicked"
+                                            <Button Grid.Column="4" Content="{x:Bind UnpairLabel, Mode=OneWay}"
+                                                    Tag="{x:Bind Address}" Click="ForgetClicked" IsEnabled="{x:Bind CanUnpair, Mode=OneWay}"
                                                     VerticalAlignment="Center" />
-                                            <Button Grid.Column="5" Content="Info" Visibility="{x:Bind BadgeVisibility}" Tag="{x:Bind Address}" Click="DeviceInfoClicked" VerticalAlignment="Center" />
-                                            <Button Grid.Column="6" Content="{x:Bind StarGlyph, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind StarHint}" Tag="{x:Bind Address}" Click="FavoriteClicked" VerticalAlignment="Center" />
+                                            <Button Grid.Column="5" Content="Info" Visibility="{x:Bind BadgeVisibility, Mode=OneWay}" Tag="{x:Bind Address}" Click="DeviceInfoClicked" VerticalAlignment="Center" />
+                                            <Button Grid.Column="6" Content="{x:Bind StarGlyph, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind StarHint, Mode=OneWay}" Tag="{x:Bind Address}" Click="FavoriteClicked" VerticalAlignment="Center" />
                                         </Grid>
                                     </DataTemplate>
                                 </ListView.ItemTemplate>
@@ -323,22 +333,22 @@
                                     <DataTemplate x:DataType="local:DeviceRow">
                                         <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="14"
                                               Padding="8,10">
-                                            <FontIcon Grid.Column="0" Glyph="{x:Bind Glyph}"
+                                            <FontIcon Grid.Column="0" Glyph="{x:Bind Glyph, Mode=OneWay}"
                                                       FontSize="20" VerticalAlignment="Center" />
                                             <StackPanel Grid.Column="1" VerticalAlignment="Center"
                                                         Spacing="2">
-                                                <TextBlock Text="{x:Bind Name}" FontSize="14" />
-                                                <TextBlock Text="{x:Bind Detail}" FontSize="12"
+                                                <TextBlock Text="{x:Bind Name, Mode=OneWay}" FontSize="14" />
+                                                <TextBlock Text="{x:Bind Detail, Mode=OneWay}" FontSize="12"
                                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                             </StackPanel>
                                             <TextBlock Grid.Column="2" Text="{x:Bind Signal, Mode=OneWay}"
                                                        FontSize="12" MinWidth="64"
                                                        VerticalAlignment="Center"
                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                            <Button Grid.Column="3" Content="{x:Bind ActionLabel}"
+                                            <Button Grid.Column="3" Content="{x:Bind ActionLabel, Mode=OneWay}"
                                                     Tag="{x:Bind Address}" Click="ConnectClicked"
                                                     MinWidth="92" VerticalAlignment="Center" />
-                                            <Button Grid.Column="4" Content="{x:Bind StarGlyph, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind StarHint}" Tag="{x:Bind Address}" Click="FavoriteClicked" VerticalAlignment="Center" />
+                                            <Button Grid.Column="4" Content="{x:Bind StarGlyph, Mode=OneWay}" ToolTipService.ToolTip="{x:Bind StarHint, Mode=OneWay}" Tag="{x:Bind Address}" Click="FavoriteClicked" VerticalAlignment="Center" />
                                         </Grid>
                                     </DataTemplate>
                                 </ListView.ItemTemplate>
@@ -350,8 +360,9 @@
                 <!-- The log belongs on this page. While the stack is being brought
                      up it is the most useful control here, and hiding it behind a
                      tab means a failure looks like nothing happening at all. -->
-                <Expander Grid.Row="4" HorizontalAlignment="Stretch"
-                          HorizontalContentAlignment="Stretch" IsExpanded="True">
+                <Expander x:Name="LogExpander" Grid.Row="4" HorizontalAlignment="Stretch"
+                          HorizontalContentAlignment="Stretch" IsExpanded="True"
+                          Expanding="LogExpanderExpanding">
                     <Expander.Header>
                         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12"
                               HorizontalAlignment="Stretch">
@@ -362,11 +373,13 @@
                                           ZoomMode="Disabled">
                                 <StackPanel Orientation="Horizontal" Spacing="8"
                                             HorizontalAlignment="Right">
-                                    <ToggleSwitch x:Name="DebugLogSwitch"
-                                                  OnContent="Debug on"
-                                                  OffContent="Debug off"
-                                                  Toggled="DebugLogToggled"
-                                                  ToolTipService.ToolTip="Detailed HCI, ACL, and ISO packets. Turning debug off clears the detailed log." />
+                                    <Button x:Name="RefreshAudioButton" Content="Refresh audio"
+                                            Click="RefreshAudioClicked" IsEnabled="False"
+                                            ToolTipService.ToolTip="Rebuild only the stereo audio channels (CIS) in ~1 s without disconnecting Bluetooth." />
+                                    <ComboBox x:Name="DebugModeBox" MinWidth="148"
+                                              VerticalAlignment="Center"
+                                              SelectionChanged="DebugModeChanged"
+                                              ToolTipService.ToolTip="Off: normal log. Diagnostics: connection, latency, sync, packet loss &amp; range telemetry with zero lag. Full HCI: raw HCI/ACL/ISO wire dump." />
                                     <ToggleSwitch x:Name="LevelLogSwitch"
                                                   OnContent="Bands on"
                                                   OffContent="Bands off"
@@ -382,6 +395,8 @@
                                                   Toggled="FollowLogToggled" />
                                     <Button Content="↓ Bottom" Click="ScrollLogBottomClicked"
                                             ToolTipService.ToolTip="Jump to the end and follow new entries again" />
+                                    <Button x:Name="CopyLast500Button" Content="Copy last 500"
+                                            Click="CopyLast500Clicked" Visibility="Collapsed" />
                                     <Button x:Name="CopyLogButton" Content="Copy all"
                                             Click="CopyLogClicked" />
                                     <Button Content="Vymazat" Click="ClearLogClicked" />
@@ -502,12 +517,12 @@
                 <StackPanel Spacing="16" HorizontalAlignment="Stretch">
                     <StackPanel Spacing="3">
                         <StackPanel Orientation="Horizontal" Spacing="10">
-                            <TextBlock Text="OpenLEAudio 4" FontSize="28" FontWeight="SemiBold" />
-                            <TextBlock Text="Google LC3 (liblc3) + Android BAP configuration order"
+                            <TextBlock Text="OpenLEAudio 7" FontSize="28" FontWeight="SemiBold" />
+                            <TextBlock Text="Google LC3 (liblc3) • 1M Long-Range &amp; Fast Connect"
                                        FontSize="13" Opacity="0.7" TextWrapping="Wrap" />
                             <Border Background="{ThemeResource AccentFillColorDefaultBrush}"
                                     CornerRadius="5" Padding="8,3" VerticalAlignment="Center">
-                                <TextBlock Text="1.0" FontSize="12"
+                                <TextBlock Text="v7.2.0" FontSize="12"
                                            Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
                             </Border>
                         </StackPanel>
@@ -552,12 +567,12 @@
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1" CornerRadius="10" Padding="20">
                             <StackPanel Spacing="9">
-                                <TextBlock Text="Windows-compatible behavior with configurable choices" FontSize="19" FontWeight="SemiBold"
+                                <TextBlock Text="Google LC3 and Android&apos;s configuration order" FontSize="19" FontWeight="SemiBold"
                                            TextWrapping="Wrap" />
                                 <TextBlock TextWrapping="Wrap" LineHeight="21"
-                                           Text="The default preset follows observed Windows LE Audio behavior: 48 kHz LC3, compatible ASCS operation ordering, atomic configuration of both ASEs, and similar QoS. This is an independent implementation of Bluetooth LE Audio standards, not a copy of the Microsoft driver." />
+                                           Text="Audio is encoded by liblc3, Google&apos;s reference LC3 implementation - the same codec Android ships and the one every LE Audio headset on the market is tested against. The stream configuration is chosen the way Android chooses it: an ordered list is walked and the first entry the headphones accept is used, starting with the 48 kHz 10 ms setting a phone asks for first. Version 1 asked for the configuration captured from the Windows driver instead, which is a different setting five places further down that list." />
                                 <TextBlock TextWrapping="Wrap" LineHeight="21"
-                                           Text="Unlike the system driver, OpenLEAudio exposes LC3 bitrate, frame duration, PHY, retransmissions, latency, and presentation delay. The Windows-like preset is the recommended starting point. Custom mode unlocks individual values." />
+                                           Text="The ASCS operations this sends match Android&apos;s byte for byte, which is checked by tests rather than assumed. Unlike the system driver, LC3 bitrate, frame duration, PHY, retransmissions, latency and presentation delay remain configurable: Custom unlocks them, and every value is still checked against what the headphones published before anything is sent." />
                             </StackPanel>
                         </Border>
                     </Grid>
@@ -641,15 +656,15 @@
                             <TextBlock Text="Credits" FontSize="19" FontWeight="SemiBold"
                                        TextWrapping="Wrap" />
                             <TextBlock Text="FajkPes" FontSize="15" FontWeight="SemiBold" />
-                            <TextBlock Text="Author. Direction, testing against real hardware, and the USB traces that every decision in this stack was measured against rather than guessed at."
+                            <TextBlock Text="Author. Architecture, direction, testing against real hardware, and the USB/HCI traces that every decision in this stack was measured against rather than guessed at."
                                        TextWrapping="Wrap" FontSize="12"
                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            <TextBlock Text="Claude Code  •  ChatGPT Codex" TextWrapping="Wrap"
+                            <TextBlock Text="Google Antigravity (Gemini)  •  Claude Code  •  ChatGPT Codex" TextWrapping="Wrap"
                                        Margin="0,6,0,0" FontWeight="SemiBold" />
-                            <TextBlock Text="Implementation, debugging and documentation, under the author&apos;s direction."
+                            <TextBlock Text="Implementation, v5 range and fast-connect optimization, UI state fixes, debugging and documentation under the author&apos;s direction."
                                        TextWrapping="Wrap"
                                        FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                            <TextBlock Text="Built on the lc3-codec, p256, aes and cmac Rust crates, Microsoft&apos;s WinUSB driver, WinUI 3, and VB-Audio Virtual Cable. LC3, BAP, ASCS, PACS and the isochronous channels are Bluetooth SIG specifications; this is an independent implementation of them."
+                            <TextBlock Text="Built on Google&apos;s reference liblc3 codec, nusb, p256, aes and cmac Rust crates, Microsoft&apos;s WinUSB driver, WinUI 3, and VB-Audio Virtual Cable. LC3, BAP, ASCS, PACS and the isochronous channels are Bluetooth SIG specifications; this is an independent implementation of them."
                                        TextWrapping="Wrap" Margin="0,6,0,0"
                                        FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
                         </StackPanel>

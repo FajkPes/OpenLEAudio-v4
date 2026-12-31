@@ -267,6 +267,29 @@ pub const MEDIA_ORDER: &[Candidate] = &[
     ),
 ];
 
+/// Media priority list tuned for 1M PHY long-range stability.
+///
+/// Prefers `48_2` (48 kHz, 10 ms, 100 B = 80 kbps/ch = 160 kbps stereo) ahead
+/// of `48_4` (120 B): 17% shorter RF packets over 1M PHY measurably lower
+/// bit-error and Wi-Fi collision rates while keeping full 48 kHz / 10 ms LC3
+/// quality and leaving ~47% free airtime for retries and ACL keepalives.
+pub const RANGE_MEDIA_ORDER: &[Candidate] = &[
+    candidate(BapSetting::LC3_48_2, QosProfile::HighReliability),
+    candidate(
+        BapSetting::LC3_48_2,
+        QosProfile::Explicit {
+            retransmission_number: 7,
+            max_transport_latency_ms: 75,
+        },
+    ),
+    candidate(BapSetting::LC3_48_4, QosProfile::HighReliability),
+    candidate(BapSetting::LC3_48_1, QosProfile::HighReliability),
+    candidate(BapSetting::LC3_48_3, QosProfile::HighReliability),
+    candidate(BapSetting::LC3_24_2, QosProfile::BalancedReliability),
+    candidate(BapSetting::LC3_16_2, QosProfile::BalancedReliability),
+    candidate(BapSetting::LC3_16_1, QosProfile::BalancedReliability),
+];
+
 /// The Game scenario. Shorter frames, because latency is the thing being
 /// bought and quality is what pays for it.
 pub const GAME_ORDER: &[Candidate] = &[

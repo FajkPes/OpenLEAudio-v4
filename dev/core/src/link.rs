@@ -477,6 +477,9 @@ pub struct Link {
     /// ASE value handles learned during discovery. Teardown can then read the
     /// state directly instead of discovering ASCS all over again.
     ase_value_handles: Vec<(u8, u16)>,
+    sink_ase_value_handles: Vec<(u8, u16)>,
+    source_ase_value_handles: Vec<(u8, u16)>,
+    initial_ase_states: Vec<crate::bap::ase::AseState>,
 }
 
 impl Link {
@@ -498,6 +501,9 @@ impl Link {
             services_cache: None,
             characteristics_cache: Vec::new(),
             ase_value_handles: Vec::new(),
+            sink_ase_value_handles: Vec::new(),
+            source_ase_value_handles: Vec::new(),
+            initial_ase_states: Vec::new(),
         }
     }
 
@@ -508,6 +514,22 @@ impl Link {
     /// A teardown read may consume the disconnect before the session sees it.
     pub fn disconnected_reason(&self) -> Option<u8> {
         self.disconnected_reason.get()
+    }
+
+    /// True once an ATT transaction timed out or broke on this ACL link.
+    /// A poisoned ATT bearer cannot recover without a fresh ACL connection.
+    pub fn is_att_unavailable(&self) -> bool {
+        self.att_unavailable
+    }
+
+    /// Clears a transient ATT timeout flag when the underlying ACL link is still
+    /// alive (e.g. after a brief hand-block RF fade), draining any late ATT reply
+    /// so stream recovery can reuse the surviving Bluetooth connection.
+    pub fn recover_att_bearer(&mut self) {
+        if self.disconnected_reason.get().is_none() {
+            self.att_unavailable = false;
+            let _ = self.collect_notifications(Duration::from_millis(30));
+        }
     }
 
     /// Sends one ATT PDU and waits for the matching response.
@@ -610,8 +632,9 @@ impl Link {
             }
         }
         if !accepted { return None; }
+        let timeout = parameters.supervision_timeout.max(crate::hci::min_supervision_timeout());
         let update = crate::hci::le_connection_update(handle, parameters.interval_min,
-            parameters.interval_max, parameters.latency, parameters.supervision_timeout);
+            parameters.interval_max, parameters.latency, timeout);
         if let Err(error) = transport.queue_command(update) {
             crate::trace::note(&format!("connection parameter update could not be submitted: {error}"));
             return None;
@@ -847,6 +870,7 @@ impl Link {
     /// several writes is why disconnecting looked like the program had hung.
     /// Discover the control point's actual CCCD instead of assuming value + 1.
     pub fn subscribe_ascs_responses(&mut self, control:u16) -> Result<()> {
+        if self.ascs_control_point == Some(control) { return Ok(()); }
         let service=self.discover_services()?.into_iter().find(|s|s.uuid.as_short()==Some(pacs_uuid::SERVICE_ASCS))
             .ok_or(LinkError::ServiceMissing(pacs_uuid::SERVICE_ASCS))?;
         let characteristics=self.discover_characteristics(&service)?;
@@ -925,11 +949,25 @@ impl Link {
     /// air for every state change, and those arriving during setup are what
     /// stopped the second isochronous channel from coming up at all.
     pub fn sink_ase_handles(&mut self) -> Result<Vec<(u8, u16)>> {
-        self.ase_handles(pacs_uuid::SINK_ASE)
+        if !self.sink_ase_value_handles.is_empty() {
+            return Ok(self.sink_ase_value_handles.clone());
+        }
+        let handles = self.ase_handles(pacs_uuid::SINK_ASE)?;
+        self.sink_ase_value_handles = handles.clone();
+        Ok(handles)
     }
 
     pub fn source_ase_handles(&mut self) -> Result<Vec<(u8, u16)>> {
-        self.ase_handles(pacs_uuid::SOURCE_ASE)
+        if !self.source_ase_value_handles.is_empty() {
+            return Ok(self.source_ase_value_handles.clone());
+        }
+        let handles = self.ase_handles(pacs_uuid::SOURCE_ASE)?;
+        self.source_ase_value_handles = handles.clone();
+        Ok(handles)
+    }
+
+    pub fn take_initial_ase_states(&mut self) -> Vec<crate::bap::ase::AseState> {
+        std::mem::take(&mut self.initial_ase_states)
     }
 
     /// Reads the current state of selected Sink and Source ASEs.
@@ -1243,16 +1281,47 @@ impl Link {
                 }
 
                 // First byte of an ASE value is its id.
-                if let Ok(value) = self.read_characteristic(characteristic.value_handle) {
-                    if let Some(&ase_id) = value.first() {
-                        if !self.ase_value_handles.iter().any(|(id, _)| *id == ase_id) {
-                            self.ase_value_handles.push((ase_id, characteristic.value_handle));
+                // Never silently swallow a Sink ASE read failure: dropping one of two
+                // Sink ASEs collapses stereo silently into 1-CIS mono for the whole link.
+                let value = match self.read_characteristic(characteristic.value_handle) {
+                    Ok(v) => v,
+                    Err(err) if uuid == Some(pacs_uuid::SINK_ASE) => {
+                        if self.att_unavailable || self.disconnected_reason.get().is_some() {
+                            return Err(err);
                         }
-                        if uuid == Some(pacs_uuid::SINK_ASE) {
-                            capabilities.sink_ase_ids.push(ase_id);
-                        } else {
-                            capabilities.source_ase_ids.push(ase_id);
+                        crate::trace::note(&format!(
+                            "Sink ASE handle {:#06x} read failed ({err}); retrying once",
+                            characteristic.value_handle
+                        ));
+                        self.read_characteristic(characteristic.value_handle)?
+                    }
+                    Err(err) => {
+                        crate::trace::note(&format!(
+                            "Source ASE handle {:#06x} read skipped: {err}",
+                            characteristic.value_handle
+                        ));
+                        continue;
+                    }
+                };
+                if let Some(state) = crate::bap::ase::parse_state(&value) {
+                    if !self.initial_ase_states.iter().any(|s| s.ase_id == state.ase_id) {
+                        self.initial_ase_states.push(state);
+                    }
+                }
+                if let Some(&ase_id) = value.first() {
+                    if !self.ase_value_handles.iter().any(|(id, _)| *id == ase_id) {
+                        self.ase_value_handles.push((ase_id, characteristic.value_handle));
+                    }
+                    if uuid == Some(pacs_uuid::SINK_ASE) {
+                        if !self.sink_ase_value_handles.iter().any(|(id, _)| *id == ase_id) {
+                            self.sink_ase_value_handles.push((ase_id, characteristic.value_handle));
                         }
+                        capabilities.sink_ase_ids.push(ase_id);
+                    } else {
+                        if !self.source_ase_value_handles.iter().any(|(id, _)| *id == ase_id) {
+                            self.source_ase_value_handles.push((ase_id, characteristic.value_handle));
+                        }
+                        capabilities.source_ase_ids.push(ase_id);
                     }
                 }
             }

@@ -20,7 +20,7 @@ public sealed partial class MainWindow
         _=Task.Run(async()=>{
             while(!token.IsCancellationRequested){
                 try{
-                    using var pipe=new NamedPipeServerStream("OpenLEAudio4.Controller.v1",PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);
+                    using var pipe=new NamedPipeServerStream("OpenLEAudio6.Controller.v1",PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous|PipeOptions.CurrentUserOnly);
                     await pipe.WaitForConnectionAsync(token);
                     using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);timeout.CancelAfter(4000);
                     byte[] data=new byte[4096];int count=0;
@@ -59,7 +59,7 @@ public sealed partial class MainWindow
                 if(!_adapterOn)throw new InvalidOperationException("Turn on the OpenLEAudio adapter first.");
                 if(!string.IsNullOrEmpty(_connectedAddress)&&!AddressesMatch(address,_connectedAddress))throw new InvalidOperationException("Disconnect the current headphones first.");
                 if(!AddressesMatch(address,_connectedAddress??"")){Busy.IsActive=true;Send("connect",new(){["address"]=device!.Address,["confirmed"]=true});}
-            }else if(AddressesMatch(address,_connectedAddress??"")){Busy.IsActive=true;Send("disconnect");}
+            }else if(AddressesMatch(address,_connectedAddress??"")){_reconnectTo=null;_disconnecting=true;Busy.IsActive=true;Send("disconnect");}
         }else throw new InvalidOperationException("Unsupported controller command.");
         return new{ok=true,accepted=true};
     }

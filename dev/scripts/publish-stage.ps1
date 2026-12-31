@@ -1,7 +1,7 @@
 param(
     [string]$ReleaseRoot = (Join-Path $PSScriptRoot '..\..\release'),
     [string]$StageName = '.publish-staging',
-    [string]$TargetName = 'OpenLEAudio4'
+    [string]$TargetName = 'OpenLEAudio5'
 )
 $ErrorActionPreference = 'Stop'
 $release = [IO.Path]::GetFullPath($ReleaseRoot).TrimEnd('\', '/')
@@ -19,8 +19,8 @@ foreach ($path in @($stage, $target)) {
         throw 'Publish paths must not be directory links.'
     }
 }
-$required = @('OpenLEAudio4.exe', 'OpenLEAudio4.dll', 'OpenLEAudio4.Client.exe',
-    'OpenLEAudio4.pri', 'OpenLEAudio4.deps.json', 'OpenLEAudio4.runtimeconfig.json')
+$required = @('OpenLEAudio5.exe', 'OpenLEAudio5.dll', 'OpenLEAudio5.Client.exe',
+    'OpenLEAudio5.pri', 'OpenLEAudio5.deps.json', 'OpenLEAudio5.runtimeconfig.json')
 foreach ($name in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $name) -PathType Leaf)) { throw "Incomplete stage: missing $name" }
 }

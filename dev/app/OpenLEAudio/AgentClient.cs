@@ -48,7 +48,7 @@ public sealed class AgentClient : IDisposable
     {
         var path = FindAgent()
             ?? throw new FileNotFoundException(
-                "OpenLEAudio4.Client.exe was not found. Build the core with " +
+                "OpenLEAudio5.Client.exe was not found. Build the core with " +
                 "\"cargo build --release\" in the core directory.");
 
         var info = new ProcessStartInfo
@@ -73,6 +73,9 @@ public sealed class AgentClient : IDisposable
 
         var candidates = new List<string>
         {
+            Path.Combine(appDirectory, "OpenLEAudio6.Client.exe"),
+            Path.Combine(appDirectory, "OpenLEAudio5.Client.exe"),
+            Path.Combine(appDirectory, "OpenLEAudio_Client.exe"),
             Path.Combine(appDirectory, "OpenLEAudio4.Client.exe"),
         };
 
@@ -215,11 +218,12 @@ public sealed class AgentClient : IDisposable
             // Stop first, then quit. A quit that arrives while audio is playing
             // sits in a queue the worker cannot read until playback ends, and
             // playback does not end on its own.
+            _input.WriteLine("{\"cmd\":\"disconnect\"}");
             _input.WriteLine("{\"cmd\":\"stop\"}");
             _input.WriteLine("{\"cmd\":\"quit\"}");
             _input.Flush();
             _input.Close();
-            _process.WaitForExit(10000);
+            _process.WaitForExit(5000);
         }
         catch (Exception)
         {

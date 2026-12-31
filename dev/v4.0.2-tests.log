@@ -1,0 +1,92 @@
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_core-2i6zi3qpdbcgz\s-hnd3hfjxp0-0dcynq5-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_core-03wujbk00rt99\s-hnd3hfjwv3-02j9est-working`
+
+warning: linker stdout: Vytváří se knihovna X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\olea_core-51e04c23f729d893.lib a objekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\olea_core-51e04c23f729d893.exp.
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_probe-0prfo5xyckbp9\s-hnd3hifi6r-03o0j1n-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_captest-08bhd5m9na8k7\s-hnd3hifjes-0ypne7n-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_hcitest-3i30xpys0ceol\s-hnd3hifow6-1e317as-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_connect-0a1gku5smuplf\s-hnd3hig2p0-1tbpmtv-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\lc3_roundtrip-2h07iun915832\s-hnd3hifxc2-1d2ckl6-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_usbinfo-3lm22t0eiamso\s-hnd3higdg3-0vp9gk9-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_probe-0rx6bfo7dshfj\s-hnd3hih9c9-0elpe5d-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_captest-2my255gkp1tqp\s-hnd3hih2ls-1ivji7v-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_hcitest-2wi466xzun73z\s-hnd3higrk4-13ml1oi-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\OpenLEAudio_Client-046g63onosc7n\s-hnd3higd99-1cdimwi-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_connect-0xf09qmjtkj7c\s-hnd3hihby9-1ehxi0k-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\OpenLEAudio_Client-2u9zs0myn9hkk\s-hnd3hihpiy-1977zo0-working`
+
+warning: hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `\\?\X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\incremental\olea_usbinfo-14xnot309qfe9\s-hnd3hizjx0-0djajwb-working`
+
+warning: linker stdout: Vytváří se knihovna X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\lc3_roundtrip-9cf3e359c1d2ec6b.lib a objekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\lc3_roundtrip-9cf3e359c1d2ec6b.exp.
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: linker stdout: Vytváří se knihovna X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\olea_connect.lib a objekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\olea_connect.exp.
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: linker stdout: Vytváří se knihovna X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\OpenLEAudio_Client-1edb4a4bfdda6c25.lib a objekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\OpenLEAudio_Client-1edb4a4bfdda6c25.exp.
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: linker stdout: Vytváří se knihovna X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\OpenLEAudio_Client.lib a objekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\debug\deps\OpenLEAudio_Client.exp.
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+
+running 249 tests
+....................................................................................... 87/249
+....................................................................................... 174/249
+...........................................................................
+test result: ok. 249 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+
+running 16 tests
+................
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+

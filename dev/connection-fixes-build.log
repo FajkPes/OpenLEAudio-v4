@@ -1,0 +1,7 @@
+   Compiling olea-core v4.0.2 (X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core)
+warning: linker stdout: Vytváří se knihovna X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\release\deps\OpenLEAudio_Client.lib a objekt X:\_BACKUP\_KÓDOVÁNÍ\OpenLEAudio v3\dev\core\target\release\deps\OpenLEAudio_Client.exp.
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `olea-core` (bin "OpenLEAudio_Client") generated 1 warning
+    Finished `release` profile [optimized] target(s) in 8.79s

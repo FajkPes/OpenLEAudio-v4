@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
@@ -15,12 +15,12 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Storage.Pickers;
 
 namespace OpenLEAudio;
 
-/// <summary>One row of a device list.</summary>
 /// <summary>One row in the device lists.</summary>
 /// <remarks>
 /// A record, so two rows describing the same device in the same state compare
@@ -30,7 +30,7 @@ namespace OpenLEAudio;
 /// </remarks>
 public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
 {
-    public string Address { get; init; } = "";
+    public string Address { get; set; } = "";
 
     /// <summary>What the row is called, never empty.</summary>
     /// <remarks>
@@ -43,17 +43,17 @@ public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
     public string Name
     {
         get => string.IsNullOrWhiteSpace(_name) ? Address : _name;
-        init => _name = value;
+        set => _name = value;
     }
 
-    private readonly string _name = "";
-    public bool Paired { get; init; }
-    public bool LeAudio { get; init; }
-    public bool Connected { get; init; }
-    public bool Streaming { get; init; }
-    public bool Connecting { get; init; }
+    private string _name = "";
+    public bool Paired { get; set; }
+    public bool LeAudio { get; set; }
+    public bool Connected { get; set; }
+    public bool Streaming { get; set; }
+    public bool Connecting { get; set; }
     private int _rssi;
-    public int Rssi { get => _rssi; init => _rssi = value; }
+    public int Rssi { get => _rssi; set => _rssi = value; }
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
     public void UpdateSignal(int rssi)
@@ -62,6 +62,27 @@ public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
         _rssi = rssi;
         PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(Signal)));
     }
+
+    public void ApplyFrom(DeviceRow other)
+    {
+        if (_name == other._name && Paired == other.Paired && LeAudio == other.LeAudio &&
+            Connected == other.Connected && Streaming == other.Streaming &&
+            Connecting == other.Connecting && _rssi == other._rssi)
+        {
+            return;
+        }
+        _name = other._name;
+        Paired = other.Paired;
+        LeAudio = other.LeAudio;
+        Connected = other.Connected;
+        Streaming = other.Streaming;
+        Connecting = other.Connecting;
+        _rssi = other._rssi;
+        NotifyAll();
+    }
+
+    public void NotifyAll() =>
+        PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(string.Empty));
 
     /// <summary>Segoe Fluent Icons: a speaker for audio, the Bluetooth mark otherwise.</summary>
     public string Glyph => LeAudio ? "\uE767" : "\uE702";
@@ -82,7 +103,8 @@ public sealed record DeviceRow : System.ComponentModel.INotifyPropertyChanged
     /// A known device is connected; an unknown one is paired. Saying "Connect"
     /// for something that will run a full key exchange loses the user's trust.
     /// </summary>
-    public string ActionLabel => Connected ? Loc.T("device.disconnect") : Paired ? Loc.T("device.connect") : Loc.T("device.pair");
+    public string ActionLabel => Connected ? Loc.T("device.disconnect") : Connecting ? Loc.T("device.cancel") : Paired ? Loc.T("device.connect") : Loc.T("device.pair");
+    public bool CanUnpair => !Connected && !Connecting;
     public string UnpairLabel => Loc.T("devices.unpair");
     public string StarGlyph => FavoriteDevices.Contains(Address) ? "★" : "☆";
     public string StarHint => Loc.T("device.star_hint");
@@ -130,6 +152,9 @@ public sealed partial class MainWindow : Window
     private readonly HashSet<string> _pendingReconnectMarkers = new();
     private readonly object _logGate = new();
     private readonly StringBuilder _pendingLog = new();
+    private readonly Queue<string> _logLines = new();
+    private int _logCharCount;
+    private bool _logDirty;
     private readonly Queue<LinkHealthSample> _healthSamples = new();
     private readonly DispatcherQueueTimer _logFlushTimer;
     private DispatcherQueueTimer? _setupRefreshTimer;
@@ -147,7 +172,11 @@ public sealed partial class MainWindow : Window
     /// look like a stopped one. The three band numbers are the part that is only
     /// interesting while judging how a stream sounds.
     private bool _levelLogEnabled = true;
-    private bool _debugLogEnabled;
+    private string _debugMode = "off";
+    private bool _fillingDebugModes;
+    private readonly Dictionary<int, (long Lost, long Unacked, long Flushed, long Retries)> _prevRadioCounters = new();
+    private long _lastStreamingFrames;
+    private bool _radioHealthSeeded;
 
     /// How often the playing line is allowed to reach the log.
     ///
@@ -164,6 +193,7 @@ public sealed partial class MainWindow : Window
     private System.Windows.Forms.NotifyIcon? _trayIcon;
     private bool _runInBackground;
     private bool _exitRequested;
+    private bool _quitting;
     private bool _startupReconnectEnabled = true;
 
     /// The last set of environment problems, so identical ones are not re-logged.
@@ -187,6 +217,8 @@ public sealed partial class MainWindow : Window
     // long the app stays open.
     private const int MaxLogCharacters = 512 * 1024;
     private const int MaxNormalLogLines = 500;
+    private const int MaxDiagLogLines = 2500;
+    private const int MaxFullHciLogLines = 2500;
     private sealed record LinkHealthSample(DateTimeOffset Time, long Sent, long Failed);
 
     /// The union of a device's PAC records: everything it will accept.
@@ -217,6 +249,7 @@ public sealed partial class MainWindow : Window
     private string _activeConfigurationText = "—";
     private bool _adapterOn;
     private string? _connectedAddress;
+    private bool _disconnecting;
     private bool _suppressToggle;
 
     /// Battery percentages as the device last published them, in its own order.
@@ -230,10 +263,49 @@ public sealed partial class MainWindow : Window
     private JsonElement? _deviceInfo;
     private bool _confirmationOpen;
     private string _qosLimits = "";
+    private int? _qosMinDelayUs;
+    private int? _qosMaxDelayUs;
+    private int? _qosMaxTransportMs;
     private string _radioPowerText = "";
     private string _preflightText = "";
     private TextBlock? _radioPowerStatus;
     private TextBlock? _preflightStatus;
+
+    private sealed record ActiveCisSnapshot(
+        int Handle, int AseId, string Side, string? PhyTx, string? PhyRx,
+        double? TransportLatencyMs, int? Ft, int? Nse, int? Bn, int? MaxPdu, double? IsoIntervalMs);
+
+    private sealed record ActiveAclSnapshot(
+        string RequestedPhy, string? TxPhy, string? RxPhy, bool PhyMatched,
+        double? IntervalMs, int? Latency, int? TimeoutMs,
+        int ConfiguredLinkTimeoutS, int ConfiguredIdleLinkLatency, bool MultipointYieldEnabled);
+
+    private sealed record ActiveStreamSnapshot(
+        string Preset, string AudioContext, string AudioMode, string PlaybackSource,
+        string MicrophoneMode, string MicrophoneQuality, string MicrophoneTarget, string IdleTimeoutMin,
+        int RateHz, double FrameMs, int Octets, string RequestedPhy, string? ActualPhy, bool PhyMatched,
+        int Retransmissions, int MaxLatencyMs, double? ActualTransportLatencyMs, double PresentationDelayMs,
+        int? Ft, int? Nse, int? Bn, int? MaxPdu, double? IsoIntervalMs, string Packing, int CisCount,
+        IReadOnlyList<ActiveCisSnapshot> Cis);
+
+    private sealed record ActiveStateSnapshot(
+        bool AdapterOn, string? CommandStyle, bool Connected, string? Address,
+        ActiveAclSnapshot? Acl, ActiveStreamSnapshot? Stream);
+
+    private sealed record SettingRowVisual(
+        Border RowBorder, FrameworkElement Control, TextBlock Marker, TextBlock StateNote, bool IsPresetCard = false);
+
+    private ActiveStateSnapshot? _activeState;
+    private readonly Dictionary<string, SettingRowVisual> _settingRows = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _unappliedKeys = new(StringComparer.Ordinal);
+    private bool _unappliedBannerOwned;
+
+    private static readonly SolidColorBrush UnappliedBorderBrush = new(Windows.UI.Color.FromArgb(255, 232, 72, 85));
+    private static readonly SolidColorBrush UnappliedBackgroundBrush = new(Windows.UI.Color.FromArgb(22, 232, 72, 85));
+    private static readonly SolidColorBrush DisabledRowBackgroundBrush = new(Windows.UI.Color.FromArgb(14, 148, 163, 184));
+    private static readonly SolidColorBrush PresetGovernedBackgroundBrush = new(Windows.UI.Color.FromArgb(14, 148, 163, 184));
+    private static readonly SolidColorBrush PresetGovernedBorderBrush = new(Windows.UI.Color.FromArgb(72, 148, 163, 184));
+    private static readonly SolidColorBrush TransparentBrush = new(Windows.UI.Color.FromArgb(0, 0, 0, 0));
 
     /// When the current connection was established, for the uptime display.
     private DateTimeOffset? _connectedSince;
@@ -259,7 +331,7 @@ public sealed partial class MainWindow : Window
     private readonly List<FrameworkElement> _advancedSettingElements = new();
     private ScrollViewer? _settingsStatistics;
     private static bool IsAdvancedSetting(string key) => key is
-        "acl_phy" or "idle_link_latency" or "audio_context" or "gain";
+        "idle_link_latency" or "audio_context" or "gain";
 
     private void AdvancedSettingsChanged(object sender, RoutedEventArgs e)
     {
@@ -314,6 +386,11 @@ public sealed partial class MainWindow : Window
     public MainWindow(Task<AgentClient>? startingAgent = null)
     {
         InitializeComponent();
+        var appIconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+        if (File.Exists(appIconPath))
+        {
+            AppWindow.SetIcon(appIconPath);
+        }
         _ui = DispatcherQueue.GetForCurrentThread();
         // Set runtime defaults only after every named XAML element exists.
         // Setting IsOn in XAML raises Toggled while later elements such as the
@@ -321,8 +398,9 @@ public sealed partial class MainWindow : Window
         FollowLogSwitch.IsOn = true;
         LevelLogSwitch.IsOn = true;
         FillPlayingRates();
+        FillDebugModes();
         _logFlushTimer = _ui.CreateTimer();
-        _logFlushTimer.Interval = TimeSpan.FromMilliseconds(100);
+        _logFlushTimer.Interval = TimeSpan.FromMilliseconds(250);
         _logFlushTimer.IsRepeating = true;
         _logFlushTimer.Tick += (_, _) => FlushQueuedLog();
         _logFlushTimer.Start();
@@ -349,6 +427,8 @@ public sealed partial class MainWindow : Window
 
         StartControllerBridge();
         ConfigureTray();
+        InstallSessionEndHook();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => _agent?.Dispose();
         AppWindow.Closing += OnAppWindowClosing;
 
         Closed += (_, _) =>
@@ -471,11 +551,15 @@ public sealed partial class MainWindow : Window
         var menu = new System.Windows.Forms.ContextMenuStrip();
         menu.Items.Add(Loc.T("tray.open"), null, (_, _) => ShowFromTray());
         menu.Items.Add(Loc.T("tray.exit"), null, (_, _) => ExitFromTray());
+        var trayIconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico");
+        var trayIcon = File.Exists(trayIconPath)
+            ? new System.Drawing.Icon(trayIconPath)
+            : System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!)
+              ?? System.Drawing.SystemIcons.Application;
         _trayIcon = new System.Windows.Forms.NotifyIcon
         {
-            Text = "OpenLEAudio 4",
-            Icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!)
-                ?? System.Drawing.SystemIcons.Application,
+            Text = "OpenLEAudio 7 (v7.2.0)",
+            Icon = trayIcon,
             ContextMenuStrip = menu,
             Visible = false,
         };
@@ -505,9 +589,24 @@ public sealed partial class MainWindow : Window
 
     private void ShowFromTray() => _ui.TryEnqueue(() =>
     {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         AppWindow.Show();
+        if (AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter presenter &&
+            presenter.State == Microsoft.UI.Windowing.OverlappedPresenterState.Minimized)
+        {
+            presenter.Restore();
+        }
+        if (hwnd != IntPtr.Zero)
+        {
+            ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
         Activate();
         if (_trayIcon is not null) _trayIcon.Visible = false;
+        FlushQueuedLog(forceRender: true);
     });
 
     /// <summary>Shows the existing window when the executable is launched again.</summary>
@@ -520,12 +619,71 @@ public sealed partial class MainWindow : Window
         Close();
     });
 
+    private async void QuitAppClicked(object sender, RoutedEventArgs e)
+    {
+        if (_quitting || _confirmationOpen) return;
+        _confirmationOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Content.XamlRoot,
+                Title = Loc.T("app.disconnect_quit_confirm_title"),
+                Content = Loc.T("app.disconnect_quit_confirm_body"),
+                PrimaryButtonText = Loc.T("app.disconnect_quit_confirm_yes"),
+                CloseButtonText = Loc.T("app.disconnect_quit_confirm_cancel"),
+                DefaultButton = ContentDialogButton.Close,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            {
+                return;
+            }
+        }
+        finally
+        {
+            _confirmationOpen = false;
+        }
+
+        await DisconnectAndQuitAsync();
+    }
+
+    /// <summary>
+    /// Disconnects any active headphones, shuts down the Bluetooth/audio core,
+    /// removes the tray icon, and exits completely even when background mode is enabled.
+    /// </summary>
+    private async Task DisconnectAndQuitAsync()
+    {
+        if (_quitting) return;
+        _quitting = true;
+
+        _exitRequested = true;
+        _startupReconnectTimer?.Stop();
+        QuitAppButton.IsEnabled = false;
+        ScanStatus.Text = Loc.T("status.turning_off");
+
+        if (_trayIcon is not null)
+        {
+            _trayIcon.Visible = false;
+        }
+
+        var agent = _agent;
+        _agent = null;
+        if (agent is not null)
+        {
+            await Task.Run(() => agent.Dispose());
+        }
+
+        Close();
+    }
+
     private static void SetStartupEnabled(bool enabled)
     {
         const string path = @"Software\Microsoft\Windows\CurrentVersion\Run";
         const string valueName = "OpenLEAudio";
         using var key = Registry.CurrentUser.OpenSubKey(path, writable: true)
             ?? Registry.CurrentUser.CreateSubKey(path);
+        foreach (var legacy in new[] { "OpenLEAudio2", "OpenLEAudio3", "OpenLEAudio4", "OpenLEAudio5", "OpenLEAudio6" })
+            key.DeleteValue(legacy, throwOnMissingValue: false);
         if (enabled)
         {
             key.SetValue(valueName, $"\"{Environment.ProcessPath}\" --background");
@@ -536,7 +694,44 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void FlushQueuedLog()
+    private int CurrentMaxLogLines() => _debugMode switch
+    {
+        "off" => MaxNormalLogLines,
+        "diagnostics" => MaxDiagLogLines,
+        _ => MaxFullHciLogLines,
+    };
+
+    private void TrimLogBuffer()
+    {
+        var maxLines = CurrentMaxLogLines();
+        while (_logLines.Count > maxLines || (_logCharCount > MaxLogCharacters && _logLines.Count > 1))
+        {
+            var removed = _logLines.Dequeue();
+            _logCharCount -= removed.Length + Environment.NewLine.Length;
+        }
+        if (_logCharCount < 0) _logCharCount = 0;
+    }
+
+    private void EnqueueLogLines(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        var start = 0;
+        while (start <= text.Length)
+        {
+            var nl = text.IndexOf('\n', start);
+            var end = nl < 0 ? text.Length : nl;
+            if (end > start && text[end - 1] == '\r') end--;
+            var line = text[start..end];
+            _logLines.Enqueue(line);
+            _logCharCount += line.Length + Environment.NewLine.Length;
+            if (nl < 0) break;
+            start = nl + 1;
+        }
+        TrimLogBuffer();
+        _logDirty = true;
+    }
+
+    private void DrainPendingLog()
     {
         string text;
         lock (_logGate)
@@ -549,10 +744,31 @@ public sealed partial class MainWindow : Window
             _pendingLog.Clear();
         }
 
-        Append(text.TrimEnd('\r', '\n'));
+        EnqueueLogLines(text.TrimEnd('\r', '\n'));
     }
 
-    /// <summary>Appends to the log. UI thread only.</summary>
+    private void FlushQueuedLog(bool forceRender = false)
+    {
+        DrainPendingLog();
+        if (!_logDirty) return;
+
+        // Skip expensive DirectWrite text layout whenever the log is not on screen
+        // (window minimized to tray, user on another tab, or Activity collapsed).
+        if (!forceRender && (!AppWindow.IsVisible || DevicesPage.Visibility != Visibility.Visible || (LogExpander is not null && !LogExpander.IsExpanded)))
+        {
+            return;
+        }
+
+        _logDirty = false;
+        LogText.Text = string.Join(Environment.NewLine, _logLines);
+
+        if (_followLog)
+        {
+            ScrollLogToBottom();
+        }
+    }
+
+    /// <summary>Appends to the log ring buffer. UI thread only; rendered in 250 ms batches.</summary>
     /// <remarks>
     /// Follows the newest line only while the view is already at the bottom.
     /// Scrolling up is how someone reads what just went wrong, and yanking them
@@ -561,38 +777,18 @@ public sealed partial class MainWindow : Window
     /// </remarks>
     private void Append(string text)
     {
-        var combined = LogText.Text + text + Environment.NewLine;
-        if (!_debugLogEnabled)
-        {
-            var linesToRemove = combined.Count(character => character == '\n') - MaxNormalLogLines;
-            var cut = 0;
-            while (linesToRemove-- > 0)
-            {
-                var newline = combined.IndexOf('\n', cut);
-                if (newline < 0) break;
-                cut = newline + 1;
-            }
-            if (cut > 0) combined = combined[cut..];
-        }
-        if (combined.Length > MaxLogCharacters)
-        {
-            var remove = combined.Length - MaxLogCharacters;
-            var nextLine = combined.IndexOf('\n', remove);
-            combined = nextLine >= 0 ? combined[(nextLine + 1)..] : combined[^MaxLogCharacters..];
-        }
-        LogText.Text = combined;
+        EnqueueLogLines(text);
+    }
 
-        if (_followLog)
-        {
-            ScrollLogToBottom();
-        }
+    private void LogExpanderExpanding(Expander sender, ExpanderExpandingEventArgs args)
+    {
+        FlushQueuedLog(forceRender: true);
     }
 
     private void ScrollLogToBottom()
     {
         _programmaticLogScroll = true;
-        LogScroller.UpdateLayout();
-        LogScroller.ChangeView(null, LogScroller.ScrollableHeight, null, true);
+        LogScroller.ChangeView(null, LogScroller.ExtentHeight, null, true);
         _programmaticLogScroll = false;
     }
 
@@ -677,18 +873,56 @@ public sealed partial class MainWindow : Window
         ScrollLogToBottom();
     }
 
-    private void DebugLogToggled(object sender, RoutedEventArgs e)
+    private static readonly (string Key, string Tag)[] DebugModes =
     {
-        if (sender is not ToggleSwitch toggle || LogText is null) return;
-        _debugLogEnabled = toggle.IsOn;
-        Send("debug", new() { ["on"] = toggle.IsOn });
+        ("log.debug_mode_off", "off"),
+        ("log.debug_mode_diag", "diagnostics"),
+        ("log.debug_mode_full", "full"),
+    };
 
-        // Deliberately not cleared. Switching debug off used to empty the whole
-        // window, which took the connection history with it - exactly the part
-        // worth keeping, and the part that cannot be produced again without
-        // reconnecting. From here on it only stops new packet-level detail and
-        // lets Append trim the backlog to the shorter history limit.
-        Append(Loc.T(toggle.IsOn ? "log.debug_enabled" : "log.debug_disabled"));
+    private void FillDebugModes()
+    {
+        if (DebugModeBox is null) return;
+        _fillingDebugModes = true;
+        try
+        {
+            DebugModeBox.Items.Clear();
+            var selectIdx = 0;
+            for (var i = 0; i < DebugModes.Length; i++)
+            {
+                var (key, tag) = DebugModes[i];
+                DebugModeBox.Items.Add(new ComboBoxItem { Content = Loc.T(key), Tag = tag });
+                if (tag == _debugMode) selectIdx = i;
+            }
+            DebugModeBox.SelectedIndex = selectIdx;
+        }
+        finally
+        {
+            _fillingDebugModes = false;
+        }
+    }
+
+    private void DebugModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_fillingDebugModes || LogText is null) return;
+        if (DebugModeBox?.SelectedItem is not ComboBoxItem { Tag: string mode }) return;
+        if (mode == _debugMode) return;
+        _debugMode = mode;
+        _prevRadioCounters.Clear();
+        if (CopyLast500Button is not null)
+            CopyLast500Button.Visibility = mode == "off" ? Visibility.Collapsed : Visibility.Visible;
+        TrimLogBuffer();
+        _logDirty = true;
+        Send("debug", new() { ["level"] = mode });
+
+        var msgKey = mode switch
+        {
+            "diagnostics" => "log.debug_diag_enabled",
+            "full" => "log.debug_enabled",
+            _ => "log.debug_disabled",
+        };
+        Append(Loc.T(msgKey));
+        FlushQueuedLog();
     }
 
     private void PageChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -707,6 +941,11 @@ public sealed partial class MainWindow : Window
             _ = RefreshSetupAsync();
         }
         else _setupRefreshTimer?.Stop();
+
+        if (tag == "devices")
+        {
+            FlushQueuedLog(forceRender: true);
+        }
 
         if (tag is "settings" or "language")
         {
@@ -1196,6 +1435,9 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        _exitRequested = true;
+        _agent?.Dispose();
+
         try
         {
             var start = new ProcessStartInfo(executable) { UseShellExecute = true };
@@ -1209,8 +1451,6 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _exitRequested = true;
-        _agent?.Dispose();
         Close();
     }
 
@@ -1287,7 +1527,7 @@ public sealed partial class MainWindow : Window
         _startupReconnectActive = false;
     }
 
-    private void ConnectClicked(object sender, RoutedEventArgs e)
+    private async void ConnectClicked(object sender, RoutedEventArgs e)
     {
         StopStartupReconnect();
         if (sender is not Button { Tag: string address })
@@ -1295,16 +1535,49 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (string.Equals(address, _connectedAddress, StringComparison.OrdinalIgnoreCase))
+        if (_paired.Concat(_found).Any(r => AddressesMatch(r.Address, address) && r.Connecting))
         {
-            Busy.IsActive = true;
-            Send("disconnect");
+            _reconnectTo = null;
+            Busy.IsActive = false;
+            ShowReconnecting(false);
+            Update(address, row => row.With(connecting: false));
+            // Always send "disconnect" rather than "stop" so if the ACL just
+            // established during the Cancel click, it is torn down cleanly
+            // instead of leaving an orphaned live handle on the adapter.
+            _disconnecting = true;
+            if (!await TrySend("disconnect"))
+            {
+                _disconnecting = false;
+            }
             return;
         }
+        if (string.Equals(address, _connectedAddress, StringComparison.OrdinalIgnoreCase)
+            || _paired.Concat(_found).Any(r => AddressesMatch(r.Address, address) && r.Connected))
+        {
+            if (_disconnecting) return;
+            _reconnectTo = null;
+            _disconnecting = true;
+            Busy.IsActive = true;
+            Update(address, row => row.With(streaming: false));
+            if (!await TrySend("disconnect"))
+            {
+                _disconnecting = false;
+                Busy.IsActive = false;
+            }
+            return;
+        }
+        if (_disconnecting) return;
 
+        _reconnectTo = null;
         Busy.IsActive = true;
+        foreach (var row in _paired) if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
+        foreach (var row in _found) if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
         Update(address, row => row.With(connecting: true));
-        Send("connect", new() { ["address"] = address });
+        if (!await TrySend("connect", new() { ["address"] = address }))
+        {
+            Update(address, row => row.With(connecting: false));
+            Busy.IsActive = false;
+        }
     }
 
     private async Task ConfirmConnectionAsync(string address)
@@ -1322,6 +1595,8 @@ public sealed partial class MainWindow : Window
             if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             {
                 Busy.IsActive = true;
+                foreach (var row in _paired) if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
+                foreach (var row in _found) if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
                 Update(address, row => row.With(connecting: true));
                 Send("connect", new() { ["address"] = address, ["confirmed"] = true });
             }
@@ -1342,7 +1617,23 @@ public sealed partial class MainWindow : Window
         if (sender is not Button { Tag: string address } || !AddressesMatch(address, _connectedAddress ?? "")) return;
         var text = new StringBuilder();
         text.AppendLine(Loc.T("device.info_current"));
-        text.AppendLine(_activeConfigurationText).AppendLine(_qosLimits).AppendLine(_radioPowerText).AppendLine();
+        text.AppendLine(_activeConfigurationText).AppendLine(_qosLimits).AppendLine(_radioPowerText);
+        if (_activeState?.Acl is { } activeAcl)
+        {
+            var aclPhyStr = activeAcl.TxPhy is not null && activeAcl.RxPhy is not null
+                ? $"TX {activeAcl.TxPhy} / RX {activeAcl.RxPhy}" : "?";
+            var aclTimingStr = activeAcl.IntervalMs is not null && activeAcl.TimeoutMs is not null
+                ? $"interval {activeAcl.IntervalMs:0.##} ms, latency {activeAcl.Latency ?? 0}, timeout {activeAcl.TimeoutMs / 1000.0:0.#} s" : "";
+            text.AppendLine($"ACL PHY: {aclPhyStr} (requested: {activeAcl.RequestedPhy}) {(aclTimingStr.Length > 0 ? "· " + aclTimingStr : "")}");
+        }
+        if (_activeState?.Stream is { } activeStream && activeStream.Cis.Count > 0)
+        {
+            foreach (var c in activeStream.Cis)
+            {
+                text.AppendLine($"CIS 0x{c.Handle:X4} (ASE {c.AseId}, {c.Side}): PHY {c.PhyTx ?? "?"}/{c.PhyRx ?? "?"} · transport {c.TransportLatencyMs?.ToString("0.##") ?? "?"} ms · ISO {c.IsoIntervalMs?.ToString("0.##") ?? "?"} ms · FT={c.Ft} NSE={c.Nse} BN={c.Bn} MaxPDU={c.MaxPdu} B");
+            }
+        }
+        text.AppendLine();
         if (_deviceInfo is { } info && AddressesMatch(Text(info, "address"), address)
             && info.TryGetProperty("sink", out var sink) && sink.TryGetProperty("records", out var records))
         {
@@ -1395,8 +1686,9 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void CopyLogClicked(object sender, RoutedEventArgs e)
     {
+        DrainPendingLog();
         var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
-        package.SetText(LogText.Text);
+        package.SetText(string.Join(Environment.NewLine, _logLines));
         Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
 
         CopyLogButton.Content = Loc.T("log.copied");
@@ -1412,7 +1704,41 @@ public sealed partial class MainWindow : Window
         reset.Start();
     }
 
-    private void ClearLogClicked(object sender, RoutedEventArgs e) => LogText.Text = "";
+    private void CopyLast500Clicked(object sender, RoutedEventArgs e)
+    {
+        DrainPendingLog();
+        var package = new Windows.ApplicationModel.DataTransfer.DataPackage();
+        package.SetText(string.Join(Environment.NewLine, _logLines.TakeLast(MaxNormalLogLines)));
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+
+        CopyLast500Button.Content = Loc.T("log.copied");
+
+        var reset = _ui.CreateTimer();
+        reset.Interval = TimeSpan.FromSeconds(2);
+        reset.IsRepeating = false;
+        reset.Tick += (t, _) =>
+        {
+            CopyLast500Button.Content = Loc.T("log.copy_last_500");
+            t.Stop();
+        };
+        reset.Start();
+    }
+
+    private void ClearLogClicked(object sender, RoutedEventArgs e)
+    {
+        lock (_logGate) { _pendingLog.Clear(); }
+        _logLines.Clear();
+        _logCharCount = 0;
+        _logDirty = false;
+        LogText.Text = "";
+    }
+
+    private void RefreshAudioClicked(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_connectedAddress)) return;
+        Append(Loc.T("log.refresh_audio"));
+        Send("rebuild-stream");
+    }
 
     // ----------------------------------------------------------------- events
 
@@ -1425,7 +1751,7 @@ public sealed partial class MainWindow : Window
             case "ready":
                 _mediaBridge?.Dispose();
                 _mediaBridge = new MediaBridge(DispatcherQueue, (cmd, args) => TrySend(cmd, args), text => Append(text));
-                Append(Loc.T("log.core_ready"));
+                Append($"OpenLEAudio 7 (v7.2.0) [{Environment.ProcessPath}] — {Loc.T("log.core_ready")}");
                 // Fetched now, not when the page is first opened: the values are
                 // then already there the moment someone looks.
                 Send("settings");
@@ -1463,12 +1789,15 @@ public sealed partial class MainWindow : Window
                 break;
 
             case "paired":
+            {
+                var pairedAddress = Text(message, "address");
                 PromoteToPaired(
-                    Text(message, "address"),
+                    pairedAddress,
                     Text(message, "name"),
                     message.TryGetProperty("leAudio", out var pairedLeAudio) && pairedLeAudio.GetBoolean(),
-                    false);
+                    AddressesMatch(pairedAddress, _connectedAddress ?? ""));
                 break;
+            }
 
             case "capabilities":
                 Append(Text(message, "summary"));
@@ -1477,7 +1806,9 @@ public sealed partial class MainWindow : Window
 
             case "connected":
                 _connectedAddress = Text(message, "address");
+                if (RefreshAudioButton is not null) RefreshAudioButton.IsEnabled = true;
                 _healthSamples.Clear();
+                _radioHealthSeeded = false;
                 ShowReconnecting(false);
                 ShowConnectedHint();
                 PromoteToPaired(_connectedAddress, Text(message, "name"), true, true);
@@ -1495,21 +1826,41 @@ public sealed partial class MainWindow : Window
                 break;
 
             case "disconnected":
+                _disconnecting = false;
+                Busy.IsActive = false;
                 Update(_connectedAddress, row => row.With(connected: false, streaming: false, connecting: false));
+                Update(Text(message, "address"), row => row.With(connected: false, streaming: false, connecting: false));
+                foreach (var row in _paired) if (row.Connected || row.Connecting || row.Streaming) row.ApplyFrom(row.With(connected: false, streaming: false, connecting: false));
+                foreach (var row in _found) if (row.Connected || row.Connecting || row.Streaming) row.ApplyFrom(row.With(connected: false, streaming: false, connecting: false));
                 _connectedAddress = null;
+                if (RefreshAudioButton is not null) RefreshAudioButton.IsEnabled = false;
+                ShowReconnecting(false);
+                _healthSamples.Clear();
+                _radioHealthSeeded = false;
+                StopUptimeClock();
+                var mutedMetricBrush = Brush("TextFillColorSecondaryBrush");
+                SignalMetric.Text = Loc.T("metrics.signal", "-");
+                SignalMetric.Foreground = mutedMetricBrush;
+                LossMetric.Text = Loc.T("metrics.radio_unknown");
+                LossMetric.Foreground = mutedMetricBrush;
+                StabilityMetric.Text = Loc.T("metrics.waiting");
+                StabilityMetric.Foreground = mutedMetricBrush;
                 _activeConfigurationText = "—";
                 _radioPowerText = "";
                 _qosLimits = "";
+                _qosMinDelayUs = null;
+                _qosMaxDelayUs = null;
+                _qosMaxTransportMs = null;
+                if (_activeState is not null)
+                    _activeState = _activeState with { Connected = false, Address = null, Acl = null, Stream = null };
                 if (_activeConfiguration is not null) _activeConfiguration.Text = _activeConfigurationText;
                 if (_radioPowerStatus is not null) _radioPowerStatus.Text = _radioPowerText;
-                _healthSamples.Clear();
-                StopUptimeClock();
-                SignalMetric.Text = Loc.T("metrics.signal", "-");
-                LossMetric.Text = Loc.T("metrics.loss", 0, "0.00 %");
-                StabilityMetric.Text = Loc.T("metrics.waiting");
+                _pendingReconnectMarkers.Clear();
+                RefreshAllSettingStates();
                 Append(Loc.T("log.disconnected"));
 
-                if (_reconnectTo is { } address)
+                var wasAutomaticDrop = message.TryGetProperty("automatic", out var autoEl) && autoEl.ValueKind == JsonValueKind.True;
+                if (_reconnectTo is { } address && !wasAutomaticDrop)
                 {
                     _reconnectTo = null;
                     _ = ReconnectAfterDelay(address);
@@ -1564,6 +1915,7 @@ public sealed partial class MainWindow : Window
                 if (!message.GetProperty("valid").GetBoolean())
                 {
                     _reconnectTo = null;
+                    _disconnecting = false;
                     Busy.IsActive = false;
                     Update(Text(message, "address"), row => row.With(connecting: false));
                     SettingsNotice.Title = Loc.T("preflight.invalid");
@@ -1575,17 +1927,39 @@ public sealed partial class MainWindow : Window
                 break;
             case "radio-power":
                 string PowerValue(string key) => message.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number ? v.ToString() + " dBm" : Loc.T("radio.unknown");
-                _radioPowerText = $"{Loc.T("radio.tx")} (ACL PHY {message.GetProperty("phy")}): {PowerValue("currentDbm")} · {Loc.T("radio.link_max")}: {PowerValue("connectionMaxDbm")} · {Loc.T("radio.range")}: {PowerValue("minDbm")} … {PowerValue("adapterMaxDbm")}";
+                var phyNum = message.TryGetProperty("phy", out var phyProp) && phyProp.ValueKind == JsonValueKind.Number ? phyProp.GetInt32() : 0;
+                var phyText = phyNum switch { 1 => "1M", 2 => "2M", 3 => "Coded", _ => phyNum.ToString() };
+                var remotePart = message.TryGetProperty("remoteCurrentDbm", out var rem) && rem.ValueKind == JsonValueKind.Number
+                    ? $" · Peer TX: {rem} dBm"
+                    : "";
+                _radioPowerText = $"{Loc.T("radio.tx")} (ACL {phyText}): {PowerValue("currentDbm")} · {Loc.T("radio.link_max")}: {PowerValue("connectionMaxDbm")} · {Loc.T("radio.range")}: {PowerValue("minDbm")} … {PowerValue("adapterMaxDbm")}{remotePart}";
                 if (_radioPowerStatus is not null) _radioPowerStatus.Text = _radioPowerText;
                 break;
+            case "active-state":
+                OnActiveState(message);
+                break;
+
+            case "acl-updated":
+                OnAclUpdated(message);
+                break;
+
+            case "acl-phy-updated":
+                OnAclPhyUpdated(message);
+                break;
+
             case "qos-limits":
+                _qosMinDelayUs = TryInt(message, "minDelayUs");
+                _qosMaxDelayUs = TryInt(message, "maxDelayUs");
+                _qosMaxTransportMs = TryInt(message, "maxTransportMs");
                 _qosLimits = $"{Text(message, "codec")}: presentation: {message.GetProperty("minDelayUs")}–{message.GetProperty("maxDelayUs")} µs; transport ≤ {message.GetProperty("maxTransportMs")} ms";
+                RefreshAllSettingStates();
                 break;
             case "streaming-started":
                 Update(_connectedAddress, row => row.With(connected: true, streaming: true, connecting: false));
                 _activeConfigurationText = Text(message, "configuration");
                 if (_activeConfiguration is not null) _activeConfiguration.Text = _activeConfigurationText;
                 Append($"All configured ASEs confirmed Streaming: {_activeConfigurationText}. This is configuration, not measured acoustic latency.");
+                RefreshAllSettingStates();
                 break;
 
             case "audio-recovery":
@@ -1596,7 +1970,10 @@ public sealed partial class MainWindow : Window
             case "streaming-stopped":
                 _activeConfigurationText = "—";
                 if (_activeConfiguration is not null) _activeConfiguration.Text = _activeConfigurationText;
+                if (_activeState is not null)
+                    _activeState = _activeState with { Stream = null };
                 Update(_connectedAddress, row => row.With(streaming: false));
+                RefreshAllSettingStates();
                 break;
 
             case "streaming":
@@ -1624,13 +2001,16 @@ public sealed partial class MainWindow : Window
                 break;
 
             case "error":
+                _disconnecting = false;
                 Append(Text(message, "text"));
                 OnCommandFailed(Text(message, "cmd"));
                 break;
 
             case "done":
-                if (Text(message, "cmd") == "check") _environmentCheckPending = false;
-                OnCommandFinished(Text(message, "cmd"));
+                var doneCmd = Text(message, "cmd");
+                if (doneCmd == "check") _environmentCheckPending = false;
+                if (doneCmd is "disconnect" or "stop") _disconnecting = false;
+                OnCommandFinished(doneCmd);
                 break;
         }
     }
@@ -1646,6 +2026,15 @@ public sealed partial class MainWindow : Window
     {
         var failed = message.GetProperty("failed").GetInt64();
         var frames = message.GetProperty("frames").GetInt64();
+        if (frames < _lastStreamingFrames)
+        {
+            // Fresh stream after a CIS rebuild or reconnect: reset baselines
+            // so leftover Realtek hardware counters never show as new errors.
+            _prevRadioCounters.Clear();
+            _healthSamples.Clear();
+            _radioHealthSeeded = false;
+        }
+        _lastStreamingFrames = frames;
 
         var line = $"playing: {frames} frames, L {Level(message, "leftDb")} / R {Level(message, "rightDb")}";
 
@@ -1664,6 +2053,21 @@ public sealed partial class MainWindow : Window
         {
             var counts = delivered.EnumerateArray().Select(v => v.GetInt64().ToString());
             line += $", controller completed [{string.Join(", ", counts)}]";
+        }
+        if (message.TryGetProperty("fifo", out var fifoProp) && fifoProp.ValueKind == JsonValueKind.Array)
+        {
+            var fifoCounts = fifoProp.EnumerateArray().Select(v => v.GetInt64().ToString());
+            line += $", fifo [{string.Join(", ", fifoCounts)}]";
+        }
+        if (message.TryGetProperty("backlog", out var backlogProp) && backlogProp.ValueKind == JsonValueKind.Number)
+        {
+            var rateHz = _activeState?.Stream?.RateHz is > 0 ? _activeState.Stream.RateHz : 48000;
+            var bufMs = backlogProp.GetInt64() * 1000.0 / (rateHz * 2.0);
+            line += $", buf {bufMs:0}ms";
+        }
+        if (message.TryGetProperty("draining", out var drainingProp) && drainingProp.ValueKind == JsonValueKind.True)
+        {
+            line += " [BACKPRESSURE]";
         }
         int? rssi = null;
         if (message.TryGetProperty("rssi", out var rssiValue) && rssiValue.ValueKind == JsonValueKind.Number)
@@ -1685,6 +2089,8 @@ public sealed partial class MainWindow : Window
         long radioLost = 0;
         var haveRadio = false;
         var radioDetails = new List<string>();
+        long dLostTotal = 0, dUnackTotal = 0, dFlushTotal = 0, dRetryTotal = 0;
+        var haveRadioDelta = false;
         if (message.TryGetProperty("radio", out var radio) && radio.ValueKind == JsonValueKind.Array)
         {
             foreach (var channel in radio.EnumerateArray())
@@ -1692,14 +2098,61 @@ public sealed partial class MainWindow : Window
                 if (channel.TryGetProperty("lost", out var lost)
                     && lost.ValueKind == JsonValueKind.Number)
                 {
-                    radioLost += lost.GetInt64();
+                    var h = channel.GetProperty("handle").GetInt32();
+                    var lostV = lost.GetInt64();
+                    var unackV = channel.GetProperty("unacked").GetInt64();
+                    var flushV = channel.GetProperty("flushed").GetInt64();
+                    var retryV = channel.GetProperty("retransmitted").GetInt64();
+                    radioLost += lostV;
                     haveRadio = true;
-                    radioDetails.Add($"CIS {channel.GetProperty("handle").GetInt32():X4}: unacked={channel.GetProperty("unacked").GetInt64()}, flushed={channel.GetProperty("flushed").GetInt64()}, retries={channel.GetProperty("retransmitted").GetInt64()}");
+                    radioDetails.Add($"CIS {h:X4}: unacked={unackV}, flushed={flushV}, retries={retryV}");
+
+                    if (_prevRadioCounters.TryGetValue(h, out var prev))
+                    {
+                        dLostTotal += Math.Max(0, lostV - prev.Lost);
+                        dUnackTotal += Math.Max(0, unackV - prev.Unacked);
+                        dFlushTotal += Math.Max(0, flushV - prev.Flushed);
+                        dRetryTotal += Math.Max(0, retryV - prev.Retries);
+                        haveRadioDelta = true;
+                    }
+                    _prevRadioCounters[h] = (lostV, unackV, flushV, retryV);
                 }
             }
         }
 
-        if (haveRadio)
+        if (_debugMode != "off")
+        {
+            if (message.TryGetProperty("skewZeroPct", out var szp) && szp.ValueKind == JsonValueKind.Number)
+            {
+                var streak = message.TryGetProperty("skewStreak", out var sk) && sk.ValueKind == JsonValueKind.Number
+                    ? sk.GetInt64()
+                    : 0;
+                line += $", sync {szp.GetInt32()}% (skew2 {streak}/3s)";
+            }
+            if (message.TryGetProperty("dtMinMs", out var dtMin) && dtMin.ValueKind == JsonValueKind.Number
+                && message.TryGetProperty("dtMaxMs", out var dtMax) && dtMax.ValueKind == JsonValueKind.Number)
+            {
+                line += $", dt {dtMin.GetDouble():0.0}-{dtMax.GetDouble():0.0}ms";
+            }
+            if (message.TryGetProperty("paceUs", out var pace) && pace.ValueKind == JsonValueKind.Number)
+            {
+                var p = pace.GetInt64();
+                line += $", pace {(p >= 0 ? "+" : "")}{p}us";
+            }
+            if (message.TryGetProperty("cisGapMs", out var gap) && gap.ValueKind == JsonValueKind.Number)
+            {
+                line += $", cisΔ {gap.GetDouble():0.0}ms";
+            }
+            if (haveRadioDelta)
+            {
+                line += $", air Δlost +{dLostTotal} (unack +{dUnackTotal}, flush +{dFlushTotal}, retry +{dRetryTotal}, totLost {radioLost})";
+            }
+            else if (haveRadio)
+            {
+                line += ", radio [" + string.Join("; ", radioDetails) + "]";
+            }
+        }
+        else if (haveRadio)
         {
             line += ", radio counters [" + string.Join("; ", radioDetails) + "]";
         }
@@ -1731,6 +2184,15 @@ public sealed partial class MainWindow : Window
 
 
         var sent = message.TryGetProperty("sent", out var sentValue) ? sentValue.GetInt64() : frames;
+        if (haveRadio && !_radioHealthSeeded)
+        {
+            // First hardware counter reading on this stream: Realtek dongles
+            // keep cumulative counters across sessions/rebuilds until unplugged,
+            // so seed the 60s window from this baseline instead of counting
+            // leftover hardware history as brand-new errors.
+            _healthSamples.Clear();
+            _radioHealthSeeded = true;
+        }
         var lostTotal = haveRadio ? radioLost : failed;
         _healthSamples.Enqueue(new LinkHealthSample(now, sent, lostTotal));
         while (_healthSamples.Count > 1 && now - _healthSamples.Peek().Time > TimeSpan.FromSeconds(60))
@@ -1745,23 +2207,27 @@ public sealed partial class MainWindow : Window
 
         var goodSignal = rssi is null || rssi >= -70;
         var poorSignal = rssi is not null && rssi < -80;
+        var radioBrush = !haveRadio
+            ? Brush("TextFillColorSecondaryBrush")
+            : lost60 > 0
+                ? Brush("SystemFillColorCriticalBrush")
+                : Brush("SystemFillColorSuccessBrush");
         if (lost60 > 0 || poorSignal)
         {
             SignalMetric.Foreground = poorSignal
                 ? Brush("SystemFillColorCriticalBrush") : Brush("TextFillColorPrimaryBrush");
-            LossMetric.Foreground = lost60 > 0
-                ? Brush("SystemFillColorCriticalBrush") : Brush("SystemFillColorSuccessBrush");
+            LossMetric.Foreground = radioBrush;
             StabilityMetric.Foreground = Brush("SystemFillColorCriticalBrush");
             StabilityMetric.Text = Loc.T("metrics.unstable");
         }
         else if (!goodSignal)
         {
             SignalMetric.Foreground = Brush("SystemFillColorCautionBrush");
-            LossMetric.Foreground = Brush("SystemFillColorSuccessBrush");
+            LossMetric.Foreground = radioBrush;
             StabilityMetric.Foreground = Brush("SystemFillColorCautionBrush");
             StabilityMetric.Text = Loc.T("metrics.fair");
         }
-        else if (!haveRadio || rssi is null)
+        else if (rssi is null && !haveRadio)
         {
             SignalMetric.Foreground = Brush("TextFillColorSecondaryBrush");
             LossMetric.Foreground = Brush("TextFillColorSecondaryBrush");
@@ -1770,8 +2236,9 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            SignalMetric.Foreground = Brush("SystemFillColorSuccessBrush");
-            LossMetric.Foreground = Brush("SystemFillColorSuccessBrush");
+            SignalMetric.Foreground = rssi is not null
+                ? Brush("SystemFillColorSuccessBrush") : Brush("TextFillColorSecondaryBrush");
+            LossMetric.Foreground = radioBrush;
             StabilityMetric.Foreground = Brush("SystemFillColorSuccessBrush");
             StabilityMetric.Text = Loc.T("metrics.stable");
         }
@@ -2308,14 +2775,29 @@ public sealed partial class MainWindow : Window
 
         // Off means off: nothing is being searched for, and nothing found
         // earlier is still there to click on.
+        _disconnecting = false;
+        _reconnectTo = null;
         Busy.IsActive = false;
         ScanStatus.Text = Loc.T("status.off");
         _found.Clear();
         _connectedAddress = null;
+        _activeState = new ActiveStateSnapshot(false, null, false, null, null, null);
+        _pendingReconnectMarkers.Clear();
+        ShowReconnecting(false);
+        _healthSamples.Clear();
+        StopUptimeClock();
+        var offMetricBrush = Brush("TextFillColorSecondaryBrush");
+        SignalMetric.Text = Loc.T("metrics.signal", "-");
+        SignalMetric.Foreground = offMetricBrush;
+        LossMetric.Text = Loc.T("metrics.radio_unknown");
+        LossMetric.Foreground = offMetricBrush;
+        StabilityMetric.Text = Loc.T("metrics.waiting");
+        StabilityMetric.Foreground = offMetricBrush;
+        RefreshAllSettingStates();
 
-        for (var i = 0; i < _paired.Count; i++)
+        foreach (var row in _paired)
         {
-            _paired[i] = _paired[i].With(connected: false, streaming: false, connecting: false);
+            row.ApplyFrom(row.With(connected: false, streaming: false, connecting: false));
         }
     }
 
@@ -2351,7 +2833,34 @@ public sealed partial class MainWindow : Window
                 break;
 
             case "connect":
+                Busy.IsActive = false;
+                ShowReconnecting(false);
+                foreach (var row in _paired)
+                {
+                    if (row.Connecting && !row.Connected) row.ApplyFrom(row.With(connecting: false));
+                }
+                foreach (var row in _found)
+                {
+                    if (row.Connecting && !row.Connected) row.ApplyFrom(row.With(connecting: false));
+                }
+                break;
+
             case "disconnect":
+                _disconnecting = false;
+                Busy.IsActive = false;
+                ShowReconnecting(false);
+                foreach (var row in _paired)
+                {
+                    if (row.Connecting || (_connectedAddress is null && (row.Connected || row.Streaming)))
+                        row.ApplyFrom(row.With(connected: false, streaming: false, connecting: false));
+                }
+                foreach (var row in _found)
+                {
+                    if (row.Connecting || (_connectedAddress is null && (row.Connected || row.Streaming)))
+                        row.ApplyFrom(row.With(connected: false, streaming: false, connecting: false));
+                }
+                break;
+
             case "forget":
                 Busy.IsActive = false;
                 break;
@@ -2364,13 +2873,13 @@ public sealed partial class MainWindow : Window
 
         if (command == "connect")
         {
-            for (var i = 0; i < _paired.Count; i++)
+            foreach (var row in _paired)
             {
-                _paired[i] = _paired[i].With(connecting: false);
+                if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
             }
-            for (var i = 0; i < _found.Count; i++)
+            foreach (var row in _found)
             {
-                _found[i] = _found[i].With(connecting: false);
+                if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
             }
         }
         else if (command == "scan")
@@ -2388,21 +2897,38 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (message.TryGetProperty("connectedAddress", out var connEl) && connEl.ValueKind == JsonValueKind.String)
+        {
+            var connAddr = connEl.GetString();
+            if (!string.IsNullOrWhiteSpace(connAddr))
+            {
+                _connectedAddress = connAddr;
+            }
+        }
+        else if (message.TryGetProperty("connected", out var isConnEl) &&
+                 isConnEl.ValueKind == JsonValueKind.False &&
+                 !Busy.IsActive)
+        {
+            _connectedAddress = null;
+        }
+        var backendStreaming = message.TryGetProperty("streaming", out var strEl) &&
+                               strEl.ValueKind == JsonValueKind.True;
+
         var rows = paired.EnumerateArray().Select(device =>
         {
             var address = Text(device, "address");
             var previous = _paired.FirstOrDefault(row => AddressesMatch(row.Address, address));
             var reported = Text(device, "name");
+            var isConnected = AddressesMatch(address, _connectedAddress ?? "");
             return new DeviceRow
             {
                 Address = address,
                 Name = UsefulDeviceName(reported, address) ? reported : previous?.Name ?? address,
                 LeAudio = device.GetProperty("leAudio").GetBoolean() || previous?.LeAudio == true,
                 Paired = true,
-                Connected = string.Equals(address, _connectedAddress, StringComparison.OrdinalIgnoreCase),
-                Streaming = previous?.Streaming == true &&
-                            string.Equals(address, _connectedAddress, StringComparison.OrdinalIgnoreCase),
-                Connecting = previous?.Connecting == true,
+                Connected = isConnected,
+                Streaming = isConnected && (backendStreaming || previous?.Streaming == true),
+                Connecting = !isConnected && previous?.Connecting == true,
                 Rssi = previous?.Rssi ?? 0,
             };
         }).ToList();
@@ -2432,11 +2958,11 @@ public sealed partial class MainWindow : Window
             else if (existing.at != index)
             {
                 _paired.Move(existing.at, index);
-                _paired[index] = rows[index];
+                existing.row.ApplyFrom(rows[index]);
             }
-            else if (!Equals(existing.row, rows[index]))
+            else
             {
-                _paired[index] = rows[index];
+                existing.row.ApplyFrom(rows[index]);
             }
         }
 
@@ -2480,7 +3006,7 @@ public sealed partial class MainWindow : Window
         if (existing is null)
             _paired.Add(promoted);
         else
-            _paired[_paired.IndexOf(existing)] = promoted;
+            existing.ApplyFrom(promoted);
 
         PairedSection.Visibility = Visibility.Visible;
     }
@@ -2510,7 +3036,8 @@ public sealed partial class MainWindow : Window
             name: name,
             rssi: message.GetProperty("rssi").GetInt32(),
             leAudio: message.GetProperty("leAudio").GetBoolean() || existing?.LeAudio == true,
-            paired: message.GetProperty("paired").GetBoolean() || existing?.Paired == true);
+            paired: message.GetProperty("paired").GetBoolean() || existing?.Paired == true,
+            connected: AddressesMatch(address, _connectedAddress ?? "") || existing?.Connected == true);
 
         if (existing is not null)
         {
@@ -2518,14 +3045,15 @@ public sealed partial class MainWindow : Window
             // Most advertisements only change RSSI. Update that text in place,
             // preserving the row, hover/focus and the button under the pointer.
             if (existing.Name == newRow.Name && existing.LeAudio == newRow.LeAudio &&
-                existing.Paired == newRow.Paired)
+                existing.Paired == newRow.Paired && existing.Connected == newRow.Connected)
             {
                 existing.UpdateSignal(newRow.Rssi);
                 return;
             }
-            _found[oldIndex] = newRow;
-            if (Rank(existing) == Rank(newRow)) return;
-            var target = _found.Take(oldIndex).Count(row => Rank(row) <= Rank(newRow));
+            var oldRank = Rank(existing);
+            existing.ApplyFrom(newRow);
+            if (oldRank == Rank(existing)) return;
+            var target = _found.Take(oldIndex).Count(row => Rank(row) <= Rank(existing));
             if (target != oldIndex) _found.Move(oldIndex, target);
             return;
         }
@@ -2562,7 +3090,8 @@ public sealed partial class MainWindow : Window
                         current.Paired == updated.Paired && current.Connected == updated.Connected &&
                         current.Connecting == updated.Connecting && current.Streaming == updated.Streaming)
                         current.UpdateSignal(updated.Rssi);
-                    else list[i] = updated;
+                    else
+                        current.ApplyFrom(updated);
                 }
             }
         }
@@ -2608,18 +3137,9 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void ShowConnectedHint()
     {
-        if (_connectedAddress is null || SettingsNotice.IsOpen)
-        {
-            return;
-        }
-
-        SettingsNotice.Severity = InfoBarSeverity.Informational;
-        SettingsNotice.Message = Loc.T("settings.connected_hint");
-
-        var button = new Button { Content = Loc.T("settings.reconnect") };
-        button.Click += ReconnectClicked;
-        SettingsNotice.ActionButton = button;
-        SettingsNotice.IsOpen = true;
+        // Truthful Settings UI: only raise the top banner when settings genuinely
+        // differ from the active connected stream/ACL/adapter. Never nag on a clean connect.
+        RefreshAllSettingStates();
     }
 
     /// <summary>
@@ -2639,17 +3159,18 @@ public sealed partial class MainWindow : Window
         // panels of radio parameters nobody touches twice. Kept first in this
         // array because that is what puts it at the top of its panel.
         new("playback", "application", 2, "section.playback", "section.playback.sub", "\uE767", Accent(45, 140, 255),
-            new[] { "audio_context", "playback_source", "audio_mode", "swap_channels", "balance", "gain", "media_controls_enabled" }),
+            new[] { "audio_context", "playback_source", "audio_mode", "swap_channels", "balance", "gain", "eq_bands", "eq_enabled", "eq_smooth", "media_controls_enabled" }),
         new("codec", "audio", 0, "section.codec", "section.codec.sub", "\uE8D6", Accent(145, 102, 224),
             new[] { "rate_hz", "frame_ms", "octets" }),
         new("radio", "audio", 0, "section.radio", "section.radio.sub", "\uE701", Accent(0, 168, 120),
-            new[] { "phy", "retransmissions", "max_latency_ms", "presentation_delay_ms",
+            new[] { "phy", "acl_phy", "retransmissions", "max_latency_ms", "presentation_delay_ms",
                     "idle_link_latency" }),
         new("connection", "connection", 1, "section.connection", "section.connection.sub", "\uE702", Accent(245, 158, 11),
             new[] { "device", "reconnect_enabled", "reconnect_interval_s", "reconnect_window_min",
-                    "startup_reconnect_enabled", "link_timeout_s", "acl_phy" }),
+                    "startup_reconnect_enabled", "link_timeout_s" }),
         new("recovery", "connection", 1, "section.recovery", "section.recovery.sub", "\uE777", Accent(0, 168, 120),
-            new[] { "audio_recovery_enabled", "audio_recovery_interval_s", "audio_recovery_window_min" }),
+            new[] { "audio_recovery_enabled", "audio_recovery_interval_s", "audio_recovery_window_min",
+                    "weak_signal_pause_enabled", "weak_signal_pause_dbm" }),
         new("sharing", "connection", 1, "section.sharing", "section.sharing.sub", "", Accent(99, 102, 241),
             new[] { "multipoint_yield_enabled", "idle_timeout_min" }),
         new("microphone", "connection", 1, "section.microphone", "section.microphone.sub", "\uE720", Accent(224, 82, 141),
@@ -2677,9 +3198,19 @@ public sealed partial class MainWindow : Window
                 : "")));
 
         // Rebuilding on every reply throws away whatever is being edited right
-        // now. The page only needs rebuilding when the set of settings changes.
+        // now. The page only needs rebuilding when the set of settings changes;
+        // still refresh active-state highlights so reopening Settings is never stale.
         if (shape == _settingsShape && _settingCards.Count > 0)
         {
+            foreach (var k in message.GetProperty("knobs").EnumerateArray())
+            {
+                _settingValues[Text(k, "key")] = Text(k, "value");
+            }
+            if (_settingValues.TryGetValue("preset", out var currentPreset))
+            {
+                _customPreset = currentPreset == "custom";
+            }
+            RefreshAllSettingStates();
             return;
         }
         _settingsShape = shape;
@@ -2693,6 +3224,7 @@ public sealed partial class MainWindow : Window
         _settingCardPanels.Clear();
         _savedMarkers.Clear();
         _codecNotes.Clear();
+        _settingRows.Clear();
         PresetHost.Children.Clear();
         var statistics = new StackPanel();
         _settingsStatistics = new ScrollViewer
@@ -2732,8 +3264,14 @@ public sealed partial class MainWindow : Window
         }
         _customPreset = knobs.TryGetValue("preset", out var presetKnob)
             && Text(presetKnob, "value") == "custom";
-        _runInBackground = knobs.TryGetValue("run_in_background", out var backgroundKnob)
-            && Text(backgroundKnob, "value") is "true" or "1";
+        _runInBackground = knobs.TryGetValue("run_in_background", out var backgroundKnob) && Text(backgroundKnob, "value") is "true" or "1";
+
+        if (knobs.TryGetValue("start_with_windows", out var startWithWindowsKnob)
+            && Text(startWithWindowsKnob, "value") is "true" or "1")
+        {
+            try { SetStartupEnabled(true); } catch { }
+        }
+
         _startupReconnectEnabled = !knobs.TryGetValue("startup_reconnect_enabled", out var startupReconnectKnob)
             || Text(startupReconnectKnob, "value") is "true" or "1";
         _preferredDevice = knobs.TryGetValue("device", out var deviceKnob)
@@ -2789,6 +3327,7 @@ public sealed partial class MainWindow : Window
 
         _populating = false;
         LayoutSettingsCards();
+        RefreshAllSettingStates();
     }
 
     private static DeviceRow? SelectStartupCandidate(IEnumerable<DeviceRow> paired,
@@ -2860,8 +3399,13 @@ public sealed partial class MainWindow : Window
 
         foreach (var knob in knobs)
         {
+            var key = Text(knob, "key");
+            if (key is "eq_enabled" or "eq_smooth")
+            {
+                continue;
+            }
             var row = Build(knob);
-            if (IsAdvancedSetting(Text(knob, "key")))
+            if (IsAdvancedSetting(key))
             {
                 _advancedSettingElements.Add(row);
                 row.Visibility = AdvancedSettingsButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
@@ -2968,13 +3512,27 @@ public sealed partial class MainWindow : Window
         grid.SizeChanged += (_, e) => ArrangePreset(e.NewSize.Width);
         ArrangePreset(grid.ActualWidth);
 
-        return new Border
+        var presetStateNote = new TextBlock
+        {
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+            Margin = new Thickness(0, 4, 0, 0),
+        };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(presetStateNote, grid.RowDefinitions.Count - 1);
+        Grid.SetColumnSpan(presetStateNote, 3);
+        grid.Children.Add(presetStateNote);
+
+        var presetBorder = new Border
         {
             Background = Brush("CardBackgroundFillColorDefaultBrush"),
             BorderBrush = accent, BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 6, 10, 6),
             Child = grid,
         };
+        _settingRows["preset"] = new SettingRowVisual(presetBorder, _presetBox, presetMarker, presetStateNote, IsPresetCard: true);
+        return presetBorder;
     }
 
 
@@ -3205,8 +3763,9 @@ public sealed partial class MainWindow : Window
             "max_latency_ms" => SliderNumber(key, value, 5, 200, 5, Loc.T("slider.lower_latency"), Loc.T("slider.more_headroom")),
             "presentation_delay_ms" => SliderNumber(key, value, 10, 200, 5, Loc.T("slider.faster"), Loc.T("slider.stable")),
             "gain" => SliderNumber(key, value, 0, 2, 0.05, Loc.T("slider.silent"), Loc.T("slider.boost")),
+            "eq_bands" => BuildEqualizerControl(value),
             "balance" => SliderNumber(key, value, -50, 50, 1, Loc.T("slider.left"), Loc.T("slider.right")),
-            "link_timeout_s" => SliderNumber(key, value, 2, 30, 1, Loc.T("slider.drop_sooner"), Loc.T("slider.survive_range")),
+            "link_timeout_s" => SliderNumber(key, value, 2, 32, 1, Loc.T("slider.drop_sooner"), Loc.T("slider.survive_range")),
             "battery_poll_min" => SliderNumber(key, value, 0, 60, 1, Loc.T("slider.never_ask"), Loc.T("slider.rarely")),
             "idle_link_latency" => SliderNumber(key, value, 0, 30, 1, Loc.T("slider.untouched"), Loc.T("slider.save_battery")),
             "idle_timeout_min" => SliderNumber(key, value, 0, 120, 1, Loc.T("slider.never"), Loc.T("slider.longer")),
@@ -3262,8 +3821,9 @@ public sealed partial class MainWindow : Window
             }),
             "audio_recovery_enabled" or "reconnect_enabled" or "startup_reconnect_enabled" or "diagnostics" or "swap_channels" or
                 "multipoint_yield_enabled" or "media_controls_enabled" or
-                "monitor_enabled" or
+                "monitor_enabled" or "weak_signal_pause_enabled" or
                 "run_in_background" or "start_with_windows" => Switch(key, value),
+            "weak_signal_pause_dbm" => SliderNumber(key, value, -95, -65, 1, "-95 dBm", "-65 dBm"),
             _ => TextField(key, value),
         };
 
@@ -3417,13 +3977,27 @@ public sealed partial class MainWindow : Window
             ApplyCodecWarning(key, value, fitNote);
         }
 
-        return new Border
+        var stateNote = new TextBlock
+        {
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+            Margin = new Thickness(0, 4, 0, 0),
+        };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(stateNote, grid.RowDefinitions.Count - 1);
+        Grid.SetColumnSpan(stateNote, 2);
+        grid.Children.Add(stateNote);
+
+        var rowBorder = new Border
         {
             BorderBrush = Brush("CardStrokeColorDefaultBrush"),
             BorderThickness = new Thickness(0, 0, 0, 1),
             Padding = new Thickness(0, 10, 0, 10),
             Child = grid,
         };
+        _settingRows[key] = new SettingRowVisual(rowBorder, control, saved, stateNote);
+        return rowBorder;
     }
 
     /// <summary>The paired headphones, plus "whichever is nearest".</summary>
@@ -3478,38 +4052,6 @@ public sealed partial class MainWindow : Window
         "applies after reconnecting the headphones" => Loc.T("scope.reconnect"),
         "applies after restarting the adapter" => Loc.T("scope.adapter"),
         _ => scope,
-    };
-
-    private static string LegacyLabel(string key) => key switch
-    {
-        "preset" => "Kvalita LC3",
-        "audio_mode" => "Audio mode",
-        "swap_channels" => "Swap left and right",
-        "rate_hz" => "Sample rate",
-        "frame_ms" => "Frame duration (ms)",
-        "octets" => "Octets per frame (bitrate)",
-        "phy" => "Radio mode",
-        "retransmissions" => "Retransmissions",
-        "max_latency_ms" => "Strop latence linku (ms)",
-        "presentation_delay_ms" => "Presentation delay (ms)",
-        "diagnostics" => "Diagnostika ASE",
-        "device" => "Preferred device",
-        "gain" => "Pre-encoder gain",
-        "idle_timeout_min" => "Uspat po tichu (minuty)",
-        "reconnect_enabled" => "Automatic reconnect",
-        "startup_reconnect_enabled" => "Connect when the app starts",
-        "reconnect_interval_s" => "Retry interval (seconds)",
-        "reconnect_window_min" => "Retry window (minutes)",
-        "command_style" => "HCI command addressing",
-        "microphone_mode" => "Headset microphone",
-        "microphone_quality" => "Kvalita mikrofonu",
-        "microphone_target" => "Microphone target",
-        "microphone_monitor" => "Odposlech mikrofonu",
-        "microphone_keep_playback" => "Keep playback active",
-        "microphone_gain" => "Hlasitost mikrofonu",
-        "run_in_background" => "Run in background",
-        "start_with_windows" => "Start with Windows",
-        _ => key,
     };
 
     /// <summary>A setting name with its help button, laid out so neither crowds the other.</summary>
@@ -3778,8 +4320,17 @@ public sealed partial class MainWindow : Window
             box.Items.Add(TranslatedComboItem(option.Label, option.Value));
         }
         var selectedIndex = Array.FindIndex(options, option =>
-            option.Value == value || option.Label.Equals(value, StringComparison.OrdinalIgnoreCase) ||
-            option.Label.Contains(value, StringComparison.OrdinalIgnoreCase));
+            string.Equals(option.Value, value, StringComparison.OrdinalIgnoreCase));
+        if (selectedIndex < 0 && !string.IsNullOrEmpty(value))
+        {
+            selectedIndex = Array.FindIndex(options, option =>
+                option.Label.Equals(value, StringComparison.OrdinalIgnoreCase));
+        }
+        if (selectedIndex < 0 && !string.IsNullOrEmpty(value))
+        {
+            selectedIndex = Array.FindIndex(options, option =>
+                option.Label.Contains(value, StringComparison.OrdinalIgnoreCase));
+        }
         box.SelectedIndex = Math.Max(0, selectedIndex);
         box.SelectionChanged += (_, _) =>
         {
@@ -3868,8 +4419,8 @@ public sealed partial class MainWindow : Window
     {
         Loc.Apply(Nav);
         RefreshTrayLanguage();
-        for (var i = 0; i < _paired.Count; i++) _paired[i] = _paired[i].With();
-        for (var i = 0; i < _found.Count; i++) _found[i] = _found[i].With();
+        foreach (var row in _paired) row.NotifyAll();
+        foreach (var row in _found) row.NotifyAll();
         _settingsShape = "";
         Send("settings");
     }
@@ -3900,6 +4451,7 @@ public sealed partial class MainWindow : Window
         };
         box.Resources["ComboBoxDropDownBackground"] = Brush("SolidBackgroundFillColorBaseBrush");
         box.Resources["ComboBoxDropDownBorderBrush"] = Brush("CardStrokeColorDefaultBrush");
+        SuppressWheelEdit(box);
         return box;
     }
 
@@ -3917,34 +4469,6 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>A number the user can type or step, kept inside real limits.</summary>
-    private NumberBox Number(string key, string value, double min, double max, double step)
-    {
-        var box = new NumberBox
-        {
-            MinWidth = 150,
-            Minimum = min,
-            Maximum = max,
-            SmallChange = step,
-            LargeChange = step * 10,
-            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
-            // Out of range values are corrected rather than refused: nobody
-            // wants a control that silently keeps a value the stack will reject.
-            ValidationMode = NumberBoxValidationMode.InvalidInputOverwritten,
-            Value = double.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
-                                    out var parsed) ? parsed : min,
-        };
-
-        box.ValueChanged += (_, args) =>
-        {
-            if (!double.IsNaN(args.NewValue))
-            {
-                ApplyFromControl(key, args.NewValue.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            }
-        };
-
-        return box;
-    }
-
     private FrameworkElement SliderNumber(string key, string value, double min, double max,
         double step, string lowLabel, string highLabel)
     {
@@ -3968,6 +4492,8 @@ public sealed partial class MainWindow : Window
             Value = parsed,
             Width = 88,
         };
+        SuppressWheelEdit(slider);
+        SuppressWheelEdit(number);
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -4023,6 +4549,7 @@ public sealed partial class MainWindow : Window
         timer.Interval = TimeSpan.FromMilliseconds(300);
         timer.IsRepeating = false;
         var pending = parsed;
+        panel.Unloaded += (_, _) => timer.Stop();
         timer.Tick += (sender, _) =>
         {
             sender.Stop();
@@ -4053,6 +4580,696 @@ public sealed partial class MainWindow : Window
         return panel;
     }
 
+    private FrameworkElement BuildEqualizerControl(string initialBands)
+    {
+        const int BandCount = 8;
+        const double MinDb = -12.0;
+        const double MaxDb = 12.0;
+        const double PadLeft = 28.0;
+        const double PadRight = 10.0;
+        const double PadY = 14.0;
+        const double CanvasHeight = 148.0;
+
+        string[] freqShort = { "60", "150", "400", "1k", "2.4k", "5k", "10k", "16k" };
+        string[] freqFull = { "60 Hz", "150 Hz", "400 Hz", "1 kHz", "2.4 kHz", "5 kHz", "10 kHz", "16 kHz" };
+
+        var bands = new double[BandCount];
+        var parts = (initialBands ?? "").Split(',', StringSplitOptions.TrimEntries);
+        for (var i = 0; i < Math.Min(BandCount, parts.Length); i++)
+        {
+            if (double.TryParse(parts[i], System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var v) && !double.IsNaN(v) && !double.IsInfinity(v))
+            {
+                bands[i] = Math.Round(Math.Clamp(v, MinDb, MaxDb), 1);
+            }
+        }
+
+        var eqEnabled = (_settingValues.GetValueOrDefault("eq_enabled", "true")) is "true" or "1";
+        var eqSmooth = (_settingValues.GetValueOrDefault("eq_smooth", "true")) is "true" or "1";
+
+        string FormatBands() => string.Join(",", bands.Select(v =>
+        {
+            var r = Math.Abs(v) < 0.05 ? 0.0 : Math.Round(v, 1);
+            return r.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+        }));
+
+        string FormatDb(double db)
+        {
+            var r = Math.Abs(db) < 0.05 ? 0.0 : Math.Round(db, 1);
+            if (r == 0.0) return "0.0";
+            return r > 0
+                ? "+" + r.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)
+                : "−" + Math.Abs(r).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        var readoutText = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = Brush("TextFillColorSecondaryBrush"),
+        };
+        var readoutBadge = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(9, 4, 9, 4),
+            Background = Brush("ControlFillColorSecondaryBrush"),
+            BorderBrush = Brush("CardStrokeColorDefaultBrush"),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = readoutText,
+        };
+
+        var smoothToggle = new ToggleButton
+        {
+            Content = Loc.T("eq.smooth"),
+            IsChecked = eqSmooth,
+            Height = 26,
+            Padding = new Thickness(10, 2, 10, 2),
+            CornerRadius = new CornerRadius(6),
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        ToolTipService.SetToolTip(smoothToggle, Loc.T("eq.smooth_tip"));
+
+        var resetButton = new Button
+        {
+            Content = Loc.T("eq.reset"),
+            Height = 26,
+            Padding = new Thickness(10, 2, 10, 2),
+            CornerRadius = new CornerRadius(6),
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var enabledSwitch = new ToggleSwitch
+        {
+            IsOn = eqEnabled,
+            OnContent = Loc.T("eq.on"),
+            OffContent = Loc.T("eq.off"),
+            MinWidth = 0,
+            MinHeight = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            FontSize = 11,
+        };
+
+        var controlsRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        controlsRow.Children.Add(smoothToggle);
+        controlsRow.Children.Add(resetButton);
+        controlsRow.Children.Add(enabledSwitch);
+
+        var header = new Grid { ColumnSpacing = 8 };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        readoutBadge.HorizontalAlignment = HorizontalAlignment.Left;
+        header.Children.Add(readoutBadge);
+        Grid.SetColumn(controlsRow, 1);
+        header.Children.Add(controlsRow);
+
+        var canvas = new Canvas
+        {
+            Height = CanvasHeight,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
+        };
+
+        // Static horizontal guide lines (+12, +6, 0, -6, -12 dB) + subtle tick labels
+        var gridLevels = new[] { 12.0, 6.0, 0.0, -6.0, -12.0 };
+        var gridLines = new Microsoft.UI.Xaml.Shapes.Line[gridLevels.Length];
+        var axisLabels = new TextBlock[3]; // +12, 0, -12
+        var axisTexts = new[] { "+12", "0", "−12" };
+
+        for (var g = 0; g < gridLevels.Length; g++)
+        {
+            var isZero = Math.Abs(gridLevels[g]) < 0.01;
+            var line = new Microsoft.UI.Xaml.Shapes.Line
+            {
+                Stroke = Brush("TextFillColorTertiaryBrush"),
+                StrokeThickness = isZero ? 1.2 : 0.8,
+                Opacity = isZero ? 0.42 : 0.16,
+                IsHitTestVisible = false,
+            };
+            gridLines[g] = line;
+            canvas.Children.Add(line);
+        }
+
+        for (var a = 0; a < axisLabels.Length; a++)
+        {
+            var tb = new TextBlock
+            {
+                Text = axisTexts[a],
+                FontSize = 9,
+                Foreground = Brush("TextFillColorTertiaryBrush"),
+                IsHitTestVisible = false,
+            };
+            axisLabels[a] = tb;
+            canvas.Children.Add(tb);
+        }
+
+        // Faint vertical stems from 0 dB to each band handle
+        var bandStems = new Microsoft.UI.Xaml.Shapes.Line[BandCount];
+        for (var i = 0; i < BandCount; i++)
+        {
+            var stem = new Microsoft.UI.Xaml.Shapes.Line
+            {
+                StrokeThickness = 1.4,
+                Opacity = 0.25,
+                IsHitTestVisible = false,
+            };
+            bandStems[i] = stem;
+            canvas.Children.Add(stem);
+        }
+
+        var fillGeometry = new PathGeometry();
+        var fillFigure = new PathFigure { IsClosed = true, IsFilled = true };
+        var fillStartLine = new LineSegment();
+        var fillBeziers = new BezierSegment[BandCount - 1];
+        var fillEndLine = new LineSegment();
+        fillFigure.Segments.Add(fillStartLine);
+        for (var i = 0; i < BandCount - 1; i++)
+        {
+            fillBeziers[i] = new BezierSegment();
+            fillFigure.Segments.Add(fillBeziers[i]);
+        }
+        fillFigure.Segments.Add(fillEndLine);
+        fillGeometry.Figures.Add(fillFigure);
+
+        var fillPath = new Microsoft.UI.Xaml.Shapes.Path
+        {
+            Data = fillGeometry,
+            IsHitTestVisible = false,
+        };
+        canvas.Children.Add(fillPath);
+
+        var strokeGeometry = new PathGeometry();
+        var strokeFigure = new PathFigure { IsClosed = false, IsFilled = false };
+        var strokeBeziers = new BezierSegment[BandCount - 1];
+        for (var i = 0; i < BandCount - 1; i++)
+        {
+            strokeBeziers[i] = new BezierSegment();
+            strokeFigure.Segments.Add(strokeBeziers[i]);
+        }
+        strokeGeometry.Figures.Add(strokeFigure);
+
+        var strokePath = new Microsoft.UI.Xaml.Shapes.Path
+        {
+            Data = strokeGeometry,
+            StrokeThickness = 2.4,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            IsHitTestVisible = false,
+        };
+        canvas.Children.Add(strokePath);
+
+        var nodeHalos = new Microsoft.UI.Xaml.Shapes.Ellipse[BandCount];
+        var nodeDots = new Microsoft.UI.Xaml.Shapes.Ellipse[BandCount];
+        for (var i = 0; i < BandCount; i++)
+        {
+            var halo = new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = 22,
+                Height = 22,
+                Opacity = 0,
+                IsHitTestVisible = false,
+            };
+            nodeHalos[i] = halo;
+            canvas.Children.Add(halo);
+
+            var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = 11,
+                Height = 11,
+                StrokeThickness = 2.2,
+                IsHitTestVisible = false,
+            };
+            nodeDots[i] = dot;
+            canvas.Children.Add(dot);
+        }
+
+        // Synchronized 8-column frequency & dB footer aligned identically with canvas X positions
+        var footerGrid = new Grid
+        {
+            Margin = new Thickness(PadLeft, 2, PadRight, 0),
+        };
+        var footerDb = new TextBlock[BandCount];
+        var footerFreq = new TextBlock[BandCount];
+        for (var i = 0; i < BandCount; i++)
+        {
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var col = new StackPanel
+            {
+                Spacing = 1,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            var dbText = new TextBlock
+            {
+                FontSize = 10,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            };
+            var hzText = new TextBlock
+            {
+                Text = freqShort[i],
+                FontSize = 10,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Foreground = Brush("TextFillColorSecondaryBrush"),
+            };
+            col.Children.Add(dbText);
+            col.Children.Add(hzText);
+            Grid.SetColumn(col, i);
+            footerGrid.Children.Add(col);
+            footerDb[i] = dbText;
+            footerFreq[i] = hzText;
+        }
+
+        var graphCard = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(6, 6, 6, 8),
+            Background = Brush("ControlFillColorSecondaryBrush"),
+            BorderBrush = Brush("CardStrokeColorDefaultBrush"),
+            BorderThickness = new Thickness(1),
+            Child = new StackPanel
+            {
+                Spacing = 2,
+                Children = { canvas, footerGrid },
+            },
+        };
+
+        var panel = new StackPanel
+        {
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Tag = NeedsFullWidth,
+        };
+        panel.Children.Add(header);
+        panel.Children.Add(graphCard);
+
+        var dragBand = -1;
+        var hoverBand = -1;
+        var dragStart = new double[BandCount];
+        var pts = new Windows.Foundation.Point[BandCount];
+        var lastFooterDb = new double[BandCount];
+        Array.Fill(lastFooterDb, double.NaN);
+        var lastReadout = "";
+        bool? lastBrushEnabled = null;
+        double lastLayoutWidth = -1;
+        long lastLiveTick = 0;
+        var lastLivePayload = "";
+
+        var accentEnabledColor = Windows.UI.Color.FromArgb(255, 56, 189, 248);
+        var deepEnabledColor = Windows.UI.Color.FromArgb(255, 45, 140, 255);
+        var accentDisabledColor = Windows.UI.Color.FromArgb(140, 148, 163, 184);
+        var deepDisabledColor = Windows.UI.Color.FromArgb(120, 100, 116, 139);
+
+        LinearGradientBrush MakeStrokeBrush(Windows.UI.Color c0, Windows.UI.Color c1)
+        {
+            var b = new LinearGradientBrush
+            {
+                StartPoint = new Windows.Foundation.Point(0, 0),
+                EndPoint = new Windows.Foundation.Point(1, 0),
+            };
+            b.GradientStops.Add(new GradientStop { Color = c0, Offset = 0.0 });
+            b.GradientStops.Add(new GradientStop { Color = c1, Offset = 1.0 });
+            return b;
+        }
+
+        LinearGradientBrush MakeFillBrush(Windows.UI.Color cTop, Windows.UI.Color cMid, byte peakAlpha, byte zeroAlpha)
+        {
+            var b = new LinearGradientBrush
+            {
+                MappingMode = BrushMappingMode.Absolute,
+                StartPoint = new Windows.Foundation.Point(0, PadY),
+                EndPoint = new Windows.Foundation.Point(0, PadY + UsableHeight()),
+            };
+            b.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(peakAlpha, cTop.R, cTop.G, cTop.B), Offset = 0.0 });
+            b.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(zeroAlpha, cMid.R, cMid.G, cMid.B), Offset = 0.5 });
+            b.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(peakAlpha, cTop.R, cTop.G, cTop.B), Offset = 1.0 });
+            return b;
+        }
+
+        var enabledStrokeBrush = MakeStrokeBrush(accentEnabledColor, deepEnabledColor);
+        var disabledStrokeBrush = MakeStrokeBrush(accentDisabledColor, deepDisabledColor);
+        var enabledFillBrush = MakeFillBrush(accentEnabledColor, deepEnabledColor, 78, 10);
+        var disabledFillBrush = MakeFillBrush(accentDisabledColor, deepDisabledColor, 22, 4);
+        var enabledSolidBrush = new SolidColorBrush(accentEnabledColor);
+        var disabledSolidBrush = new SolidColorBrush(accentDisabledColor);
+        var dotFillIdle = Brush("SolidBackgroundFillColorBaseBrush");
+        var activeBorderBrush = Brush("TextOnAccentFillColorPrimaryBrush");
+        var zeroBrush = Brush("TextFillColorTertiaryBrush");
+        var secondaryBrush = Brush("TextFillColorSecondaryBrush");
+        var primaryBrush = Brush("TextFillColorPrimaryBrush");
+
+        void SendLive(bool force)
+        {
+            var now = Environment.TickCount64;
+            if (!force && now - lastLiveTick < 8) return;
+            var encoded = FormatBands();
+            var key = (eqEnabled ? "1:" : "0:") + encoded;
+            if (!force && key == lastLivePayload) return;
+            lastLiveTick = now;
+            lastLivePayload = key;
+            Send("live-eq", new()
+            {
+                ["enabled"] = eqEnabled,
+                ["bands"] = encoded,
+            });
+        }
+
+        double UsableWidth(double w) => Math.Max(80.0, w - PadLeft - PadRight);
+        double UsableHeight() => Math.Max(40.0, CanvasHeight - 2.0 * PadY);
+        double BandX(int index, double w) => PadLeft + UsableWidth(w) * (index + 0.5) / BandCount;
+        double DbToY(double db) => PadY + (MaxDb - db) / (MaxDb - MinDb) * UsableHeight();
+        double YToDb(double y)
+        {
+            var raw = MaxDb - (y - PadY) / UsableHeight() * (MaxDb - MinDb);
+            return Math.Round(Math.Clamp(raw, MinDb, MaxDb), 1);
+        }
+
+        int NearestBand(double x, double w)
+        {
+            var best = 0;
+            var bestDist = double.MaxValue;
+            for (var i = 0; i < BandCount; i++)
+            {
+                var d = Math.Abs(x - BandX(i, w));
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = i;
+                }
+            }
+            return best;
+        }
+
+        void Render()
+        {
+            var w = canvas.ActualWidth;
+            if (w < 60) w = 380;
+            var usableH = UsableHeight();
+            var yZero = DbToY(0.0);
+
+            var accentSolid = eqEnabled ? enabledSolidBrush : disabledSolidBrush;
+
+            if (lastBrushEnabled != eqEnabled)
+            {
+                lastBrushEnabled = eqEnabled;
+                strokePath.Stroke = eqEnabled ? enabledStrokeBrush : disabledStrokeBrush;
+                fillPath.Fill = eqEnabled ? enabledFillBrush : disabledFillBrush;
+                for (var i = 0; i < BandCount; i++)
+                {
+                    bandStems[i].Stroke = accentSolid;
+                    nodeHalos[i].Fill = accentSolid;
+                }
+                graphCard.Opacity = eqEnabled ? 1.0 : 0.62;
+                canvas.IsHitTestVisible = eqEnabled;
+                smoothToggle.IsEnabled = eqEnabled;
+            }
+
+            if (Math.Abs(lastLayoutWidth - w) > 0.25)
+            {
+                lastLayoutWidth = w;
+                var lineRight = Math.Max(PadLeft + 20, w - PadRight);
+                for (var g = 0; g < gridLevels.Length; g++)
+                {
+                    var y = DbToY(gridLevels[g]);
+                    gridLines[g].X1 = PadLeft - 4;
+                    gridLines[g].X2 = lineRight;
+                    gridLines[g].Y1 = y;
+                    gridLines[g].Y2 = y;
+                }
+                var axisYs = new[] { DbToY(12.0), DbToY(0.0), DbToY(-12.0) };
+                for (var a = 0; a < axisLabels.Length; a++)
+                {
+                    Canvas.SetLeft(axisLabels[a], 2);
+                    Canvas.SetTop(axisLabels[a], axisYs[a] - 7);
+                }
+            }
+
+            for (var i = 0; i < BandCount; i++)
+            {
+                var x = BandX(i, w);
+                var y = DbToY(bands[i]);
+                pts[i] = new Windows.Foundation.Point(x, y);
+
+                var isActive = i == dragBand || i == hoverBand;
+                bandStems[i].X1 = x;
+                bandStems[i].X2 = x;
+                bandStems[i].Y1 = yZero;
+                bandStems[i].Y2 = y;
+                bandStems[i].Opacity = isActive ? 0.55 : (Math.Abs(bands[i]) >= 0.05 ? 0.25 : 0.0);
+
+                nodeHalos[i].Opacity = i == dragBand ? 0.34 : (i == hoverBand ? 0.22 : 0.0);
+                Canvas.SetLeft(nodeHalos[i], x - nodeHalos[i].Width * 0.5);
+                Canvas.SetTop(nodeHalos[i], y - nodeHalos[i].Height * 0.5);
+
+                nodeDots[i].Fill = isActive ? accentSolid : dotFillIdle;
+                nodeDots[i].Stroke = isActive ? activeBorderBrush : accentSolid;
+                Canvas.SetLeft(nodeDots[i], x - nodeDots[i].Width * 0.5);
+                Canvas.SetTop(nodeDots[i], y - nodeDots[i].Height * 0.5);
+
+                if (Math.Abs(lastFooterDb[i] - bands[i]) > 0.01)
+                {
+                    lastFooterDb[i] = bands[i];
+                    footerDb[i].Text = FormatDb(bands[i]);
+                }
+                footerDb[i].Foreground = (isActive || Math.Abs(bands[i]) >= 0.05) && eqEnabled
+                    ? accentSolid
+                    : zeroBrush;
+            }
+
+            // Smooth Catmull-Rom spline with Y control points clamped inside the graph bounds
+            strokeFigure.StartPoint = pts[0];
+            fillFigure.StartPoint = new Windows.Foundation.Point(pts[0].X, yZero);
+            fillStartLine.Point = pts[0];
+            fillEndLine.Point = new Windows.Foundation.Point(pts[BandCount - 1].X, yZero);
+
+            for (var i = 0; i < BandCount - 1; i++)
+            {
+                var p0 = i > 0 ? pts[i - 1] : pts[0];
+                var p1 = pts[i];
+                var p2 = pts[i + 1];
+                var p3 = i + 2 < BandCount ? pts[i + 2] : pts[BandCount - 1];
+
+                var c1x = p1.X + (p2.X - p0.X) / 6.0;
+                var c1y = Math.Clamp(p1.Y + (p2.Y - p0.Y) / 6.0, PadY, PadY + usableH);
+                var c2x = p2.X - (p3.X - p1.X) / 6.0;
+                var c2y = Math.Clamp(p2.Y - (p3.Y - p1.Y) / 6.0, PadY, PadY + usableH);
+
+                var cp1 = new Windows.Foundation.Point(c1x, c1y);
+                var cp2 = new Windows.Foundation.Point(c2x, c2y);
+
+                strokeBeziers[i].Point1 = cp1;
+                strokeBeziers[i].Point2 = cp2;
+                strokeBeziers[i].Point3 = p2;
+
+                fillBeziers[i].Point1 = cp1;
+                fillBeziers[i].Point2 = cp2;
+                fillBeziers[i].Point3 = p2;
+            }
+
+            // Update readout pill
+            var focus = dragBand >= 0 ? dragBand : hoverBand;
+            string nextReadout;
+            Brush nextReadoutBrush;
+            if (!eqEnabled)
+            {
+                nextReadout = focus >= 0
+                    ? $"{Loc.T("eq.bypassed")}  ·  {freqFull[focus]}  {FormatDb(bands[focus])} dB"
+                    : Loc.T("eq.bypassed");
+                nextReadoutBrush = zeroBrush;
+            }
+            else if (focus >= 0)
+            {
+                nextReadout = $"{freqFull[focus]}   {FormatDb(bands[focus])} dB";
+                nextReadoutBrush = accentSolid;
+            }
+            else
+            {
+                var maxAbs = 0.0;
+                var hi = double.MinValue;
+                var lo = double.MaxValue;
+                for (var i = 0; i < BandCount; i++)
+                {
+                    var v = bands[i];
+                    if (Math.Abs(v) > maxAbs) maxAbs = Math.Abs(v);
+                    if (v > hi) hi = v;
+                    if (v < lo) lo = v;
+                }
+                if (maxAbs < 0.05)
+                {
+                    nextReadout = Loc.T("eq.flat");
+                    nextReadoutBrush = secondaryBrush;
+                }
+                else
+                {
+                    nextReadout = $"↑ {FormatDb(hi)} dB   ↓ {FormatDb(lo)} dB";
+                    nextReadoutBrush = primaryBrush;
+                }
+            }
+            if (nextReadout != lastReadout)
+            {
+                lastReadout = nextReadout;
+                readoutText.Text = nextReadout;
+            }
+            readoutText.Foreground = nextReadoutBrush;
+
+            var isFlat = true;
+            for (var i = 0; i < BandCount; i++)
+            {
+                if (Math.Abs(bands[i]) >= 0.05)
+                {
+                    isFlat = false;
+                    break;
+                }
+            }
+            resetButton.IsEnabled = eqEnabled && !isFlat;
+        }
+
+        void ApplyBandDelta(int centerBand, double targetDb, double[] sourceBands)
+        {
+            if (Math.Abs(targetDb) < 0.15) targetDb = 0.0;
+            targetDb = Math.Round(Math.Clamp(targetDb, MinDb, MaxDb), 1);
+
+            if (eqSmooth)
+            {
+                var delta = targetDb - sourceBands[centerBand];
+                for (var i = 0; i < BandCount; i++)
+                {
+                    var factor = Math.Pow(0.5, Math.Abs(i - centerBand));
+                    bands[i] = Math.Round(Math.Clamp(sourceBands[i] + delta * factor, MinDb, MaxDb), 1);
+                }
+            }
+            else
+            {
+                Array.Copy(sourceBands, bands, BandCount);
+                bands[centerBand] = targetDb;
+            }
+        }
+
+        canvas.SizeChanged += (_, _) => Render();
+        canvas.Loaded += (_, _) => Render();
+
+        canvas.PointerPressed += (_, e) =>
+        {
+            if (!eqEnabled) return;
+            var pt = e.GetCurrentPoint(canvas).Position;
+            var w = canvas.ActualWidth > 0 ? canvas.ActualWidth : 380;
+            dragBand = NearestBand(pt.X, w);
+            hoverBand = dragBand;
+            Array.Copy(bands, dragStart, BandCount);
+            ApplyBandDelta(dragBand, YToDb(pt.Y), dragStart);
+            canvas.CapturePointer(e.Pointer);
+            Render();
+            SendLive(true);
+            e.Handled = true;
+        };
+
+        canvas.PointerMoved += (_, e) =>
+        {
+            if (!eqEnabled) return;
+            var pt = e.GetCurrentPoint(canvas).Position;
+            var w = canvas.ActualWidth > 0 ? canvas.ActualWidth : 380;
+            if (dragBand >= 0)
+            {
+                ApplyBandDelta(dragBand, YToDb(pt.Y), dragStart);
+                Render();
+                SendLive(false);
+                e.Handled = true;
+            }
+            else
+            {
+                var nextHover = NearestBand(pt.X, w);
+                if (nextHover != hoverBand)
+                {
+                    hoverBand = nextHover;
+                    Render();
+                }
+            }
+        };
+
+        void EndDrag(PointerRoutedEventArgs? e)
+        {
+            if (dragBand < 0) return;
+            dragBand = -1;
+            if (e is not null)
+            {
+                try { canvas.ReleasePointerCapture(e.Pointer); } catch { }
+            }
+            Render();
+            SendLive(true);
+            ApplyFromControl("eq_bands", FormatBands());
+        }
+
+        canvas.PointerReleased += (_, e) =>
+        {
+            EndDrag(e);
+            e.Handled = true;
+        };
+
+        canvas.PointerCaptureLost += (_, _) => EndDrag(null);
+
+        canvas.PointerExited += (_, _) =>
+        {
+            if (dragBand < 0 && hoverBand >= 0)
+            {
+                hoverBand = -1;
+                Render();
+            }
+        };
+
+        canvas.DoubleTapped += (_, e) =>
+        {
+            if (!eqEnabled) return;
+            var pt = e.GetPosition(canvas);
+            var w = canvas.ActualWidth > 0 ? canvas.ActualWidth : 380;
+            var target = NearestBand(pt.X, w);
+            var snapshot = (double[])bands.Clone();
+            ApplyBandDelta(target, 0.0, snapshot);
+            Render();
+            SendLive(true);
+            ApplyFromControl("eq_bands", FormatBands());
+            e.Handled = true;
+        };
+
+        smoothToggle.Click += (_, _) =>
+        {
+            eqSmooth = smoothToggle.IsChecked == true;
+            ApplyFromControl("eq_smooth", eqSmooth ? "true" : "false");
+        };
+
+        resetButton.Click += (_, _) =>
+        {
+            Array.Clear(bands, 0, BandCount);
+            Render();
+            SendLive(true);
+            ApplyFromControl("eq_bands", FormatBands());
+        };
+
+        enabledSwitch.Toggled += (_, _) =>
+        {
+            eqEnabled = enabledSwitch.IsOn;
+            if (!eqEnabled)
+            {
+                dragBand = -1;
+                hoverBand = -1;
+            }
+            Render();
+            SendLive(true);
+            ApplyFromControl("eq_enabled", eqEnabled ? "true" : "false");
+        };
+
+        Render();
+        return panel;
+    }
+
     private TextBox TextField(string key, string value)
     {
         var box = new TextBox { Text = value, MinWidth = 150 };
@@ -4067,22 +5284,27 @@ public sealed partial class MainWindow : Window
         _settingValues[key] = value;
 
         // Judged before it is sent, so the warning appears as the value is
-        // chosen rather than after the next reconnect fails.
-        if (_codecNotes.TryGetValue(key, out var note))
+        // chosen rather than after the next reconnect fails. Refresh all three
+        // codec keys together because PAC validation is a joint (rate, frame, octets) check.
+        if (CodecJudgedKeys.Contains(key))
         {
-            ApplyCodecWarning(key, value, note);
+            _codecValues[key] = value;
+            RefreshCodecWarnings();
         }
 
         if (PresetControlledKeys.Contains(key) && !_customPreset)
         {
             _customPreset = true;
+            _settingValues["preset"] = "custom";
             SetPresetSelection("custom");
+            RefreshAllSettingStates();
             if (!await TrySend("set", new() { ["key"] = "preset", ["value"] = "custom" }))
                 return;
             await TrySend("set", new() { ["key"] = key, ["value"] = value });
             return;
         }
 
+        RefreshAllSettingStates();
         Apply(key, value);
     }
 
@@ -4127,6 +5349,7 @@ public sealed partial class MainWindow : Window
     {
         var rawKey = Text(message, "key");
         var rawValue = Text(message, "value");
+        _settingValues[rawKey] = rawValue;
         var needs = message.GetProperty("needs").EnumerateArray().ToList();
         if (rawKey == "run_in_background")
         {
@@ -4179,60 +5402,75 @@ public sealed partial class MainWindow : Window
                 Send("settings");
             }
         }
-        if (_savedMarkers.TryGetValue(rawKey, out var marker))
+        var markerKey = rawKey is "eq_enabled" or "eq_smooth" ? "eq_bands" : rawKey;
+        var key = Label(rawKey);
+
+        // Recompute live diff against the active stream/ACL/adapter FIRST so
+        // reverting a setting back to its active value or switching preset -> custom
+        // with identical parameters clears red outlines and never nags "Apply now".
+        RefreshAllSettingStates();
+
+        var isActuallyUnapplied = _unappliedKeys.Contains(markerKey);
+        if (!isActuallyUnapplied)
         {
-            marker.Opacity = 1;
-            if (needs.Count == 0)
+            _pendingReconnectMarkers.Remove(markerKey);
+            _pendingReconnectMarkers.Remove(rawKey);
+            if (_savedMarkers.TryGetValue(markerKey, out var marker))
             {
-                marker.Text = "● " + Loc.T("settings.applied_now");
+                marker.Opacity = 1;
+                marker.Text = "● " + Loc.T(needs.Count == 0 ? "settings.applied_now" : "common.saved");
                 marker.Foreground = Brush("SystemFillColorSuccessBrush");
-                _pendingReconnectMarkers.Remove(rawKey);
 
                 var fade = _ui.CreateTimer();
                 fade.Interval = TimeSpan.FromSeconds(2);
                 fade.IsRepeating = false;
                 fade.Tick += (t, _) =>
                 {
-                    if (!_pendingReconnectMarkers.Contains(rawKey)) marker.Opacity = 0;
+                    if (!_unappliedKeys.Contains(markerKey)) marker.Opacity = 0;
                     t.Stop();
                 };
                 fade.Start();
             }
-            else
-            {
-                marker.Text = "● " + Loc.T("settings.reconnect_required");
-                marker.Foreground = Brush("SystemFillColorCriticalBrush");
-                _pendingReconnectMarkers.Add(rawKey);
-            }
         }
 
-        var key = Label(rawKey);
+        // If any settings genuinely differ from the active connection,
+        // RefreshAllSettingStates() already configured SettingsNotice with the
+        // accurate count and action button ("Apply now" / "Reconnect").
+        if (_unappliedKeys.Count > 0)
+        {
+            return;
+        }
 
-        SettingsNotice.IsOpen = true;
+        _pendingReconnectMarkers.Clear();
+        _unappliedBannerOwned = false;
         SettingsNotice.ActionButton = null;
+        SettingsNotice.Title = "";
 
         if (needs.Count == 0)
         {
             SettingsNotice.Severity = InfoBarSeverity.Success;
             SettingsNotice.Message = Loc.T("settings.saved_now", key);
+            SettingsNotice.IsOpen = true;
             return;
         }
 
-        SettingsNotice.Severity = InfoBarSeverity.Warning;
-        SettingsNotice.Message = Loc.T("settings.saved_scope", key, Scope(Text(needs[0], "scope")));
-
-        // A setting that needs a reconnect is useless without a way to do one.
-        // Telling someone what has to happen and then leaving them to work out
-        // how is the same as not applying the change at all.
-        if (_connectedAddress is not null)
+        if (_connectedAddress is not null && _activeState?.Connected == true)
         {
-            var button = new Button { Content = Loc.T("settings.reconnect") };
-            button.Click += ReconnectClicked;
-            SettingsNotice.ActionButton = button;
+            // Reverted back to active value or switched preset with identical stream parameters.
+            SettingsNotice.Severity = InfoBarSeverity.Success;
+            SettingsNotice.Message = Loc.T("settings.matches_active", key);
+            SettingsNotice.IsOpen = true;
+            return;
         }
+
+        SettingsNotice.Severity = InfoBarSeverity.Informational;
+        SettingsNotice.Message = Loc.T("settings.saved_scope", key, Scope(Text(needs[0], "scope")));
+        SettingsNotice.IsOpen = true;
     }
 
-    /// <summary>Disconnects and connects again, so a pending change takes effect.</summary>
+    private static bool RequiresFullAclReconnect(string key) => false;
+
+    /// <summary>Rebuilds the audio stream (or reconnects when ACL settings changed) so pending changes take effect.</summary>
     private void ReconnectClicked(object sender, RoutedEventArgs e)
     {
         if (_connectedAddress is null)
@@ -4240,11 +5478,774 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var needsFullAcl = _pendingReconnectMarkers.Any(RequiresFullAclReconnect)
+            || _unappliedKeys.Any(RequiresFullAclReconnect);
+        if (!needsFullAcl)
+        {
+            SettingsNotice.IsOpen = false;
+            _unappliedBannerOwned = false;
+            foreach (var pendingKey in _pendingReconnectMarkers)
+            {
+                if (_savedMarkers.TryGetValue(pendingKey, out var marker))
+                    marker.Opacity = 0;
+            }
+            _pendingReconnectMarkers.Clear();
+            Append(Loc.T("log.rebuild_stream"));
+            Send("rebuild-stream");
+            return;
+        }
+
         _reconnectTo = _connectedAddress;
         SettingsNotice.IsOpen = false;
+        _unappliedBannerOwned = false;
         Busy.IsActive = true;
         Append(Loc.T("log.reconnect_wait"));
         Send("disconnect", new() { ["validate"] = true, ["address"] = _connectedAddress });
+    }
+
+    private static int? TryInt(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.Number
+            ? v.GetInt32()
+            : null;
+
+    private static double? TryDouble(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.Number
+            ? v.GetDouble()
+            : null;
+
+    private static string? TryString(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String
+            ? v.GetString()
+            : null;
+
+    private static bool TryBool(JsonElement element, string property, bool fallback = false) =>
+        element.TryGetProperty(property, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)
+            ? v.GetBoolean()
+            : fallback;
+
+    private void OnActiveState(JsonElement message)
+    {
+        var adapterOn = TryBool(message, "adapterOn");
+        var commandStyle = TryString(message, "commandStyle");
+        var connected = TryBool(message, "connected");
+        var address = TryString(message, "address");
+
+        ActiveAclSnapshot? acl = null;
+        if (message.TryGetProperty("acl", out var aclEl) && aclEl.ValueKind == JsonValueKind.Object)
+        {
+            acl = new ActiveAclSnapshot(
+                RequestedPhy: TryString(aclEl, "requestedPhy") ?? "auto",
+                TxPhy: TryString(aclEl, "txPhy"),
+                RxPhy: TryString(aclEl, "rxPhy"),
+                PhyMatched: TryBool(aclEl, "phyMatched", true),
+                IntervalMs: TryDouble(aclEl, "intervalMs"),
+                Latency: TryInt(aclEl, "latency"),
+                TimeoutMs: TryInt(aclEl, "timeoutMs"),
+                ConfiguredLinkTimeoutS: TryInt(aclEl, "configuredLinkTimeoutS") ?? 10,
+                ConfiguredIdleLinkLatency: TryInt(aclEl, "configuredIdleLinkLatency") ?? 0,
+                MultipointYieldEnabled: TryBool(aclEl, "multipointYieldEnabled", true));
+        }
+
+        ActiveStreamSnapshot? stream = null;
+        if (message.TryGetProperty("stream", out var streamEl) && streamEl.ValueKind == JsonValueKind.Object)
+        {
+            var cisList = new List<ActiveCisSnapshot>();
+            if (streamEl.TryGetProperty("cis", out var cisArr) && cisArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var c in cisArr.EnumerateArray())
+                {
+                    cisList.Add(new ActiveCisSnapshot(
+                        Handle: TryInt(c, "handle") ?? 0,
+                        AseId: TryInt(c, "aseId") ?? 0,
+                        Side: TryString(c, "side") ?? "",
+                        PhyTx: TryString(c, "phyTx"),
+                        PhyRx: TryString(c, "phyRx"),
+                        TransportLatencyMs: TryDouble(c, "transportLatencyMs"),
+                        Ft: TryInt(c, "ft"),
+                        Nse: TryInt(c, "nse"),
+                        Bn: TryInt(c, "bn"),
+                        MaxPdu: TryInt(c, "maxPdu"),
+                        IsoIntervalMs: TryDouble(c, "isoIntervalMs")));
+                }
+            }
+            stream = new ActiveStreamSnapshot(
+                Preset: TryString(streamEl, "preset") ?? "range",
+                AudioContext: TryString(streamEl, "audioContext") ?? "media",
+                AudioMode: TryString(streamEl, "audioMode") ?? "stereo",
+                PlaybackSource: TryString(streamEl, "playbackSource") ?? "",
+                MicrophoneMode: TryString(streamEl, "microphoneMode") ?? "off",
+                MicrophoneQuality: TryString(streamEl, "microphoneQuality") ?? "balanced",
+                MicrophoneTarget: TryString(streamEl, "microphoneTarget") ?? "none",
+                IdleTimeoutMin: TryString(streamEl, "idleTimeoutMin") ?? "0.167",
+                RateHz: TryInt(streamEl, "rateHz") ?? 48000,
+                FrameMs: TryDouble(streamEl, "frameMs") ?? 10.0,
+                Octets: TryInt(streamEl, "octets") ?? 120,
+                RequestedPhy: TryString(streamEl, "requestedPhy") ?? "1M",
+                ActualPhy: TryString(streamEl, "actualPhy"),
+                PhyMatched: TryBool(streamEl, "phyMatched", true),
+                Retransmissions: TryInt(streamEl, "retransmissions") ?? 6,
+                MaxLatencyMs: TryInt(streamEl, "maxLatencyMs") ?? 60,
+                ActualTransportLatencyMs: TryDouble(streamEl, "actualTransportLatencyMs"),
+                PresentationDelayMs: TryDouble(streamEl, "presentationDelayMs") ?? 40.0,
+                Ft: TryInt(streamEl, "ft"),
+                Nse: TryInt(streamEl, "nse"),
+                Bn: TryInt(streamEl, "bn"),
+                MaxPdu: TryInt(streamEl, "maxPdu"),
+                IsoIntervalMs: TryDouble(streamEl, "isoIntervalMs"),
+                Packing: TryString(streamEl, "packing") ?? "sequential",
+                CisCount: TryInt(streamEl, "cisCount") ?? cisList.Count,
+                Cis: cisList);
+        }
+
+        _activeState = new ActiveStateSnapshot(adapterOn, commandStyle, connected, address, acl, stream);
+        RefreshAllSettingStates();
+    }
+
+    private void OnAclUpdated(JsonElement message)
+    {
+        if (_activeState?.Acl is not { } acl) return;
+        _activeState = _activeState with
+        {
+            Acl = acl with
+            {
+                IntervalMs = TryDouble(message, "intervalMs") ?? acl.IntervalMs,
+                Latency = TryInt(message, "latency") ?? acl.Latency,
+                TimeoutMs = TryInt(message, "timeoutMs") ?? acl.TimeoutMs,
+            }
+        };
+        RefreshAllSettingStates();
+    }
+
+    private void OnAclPhyUpdated(JsonElement message)
+    {
+        if (_activeState?.Acl is not { } acl) return;
+        var tx = TryString(message, "txPhy") ?? acl.TxPhy;
+        var rx = TryString(message, "rxPhy") ?? acl.RxPhy;
+        var matched = acl.RequestedPhy switch
+        {
+            "1M" => tx == "1M" && rx == "1M",
+            "2M" => tx == "2M" && rx == "2M",
+            _ => true,
+        };
+        _activeState = _activeState with
+        {
+            Acl = acl with { TxPhy = tx, RxPhy = rx, PhyMatched = matched }
+        };
+        RefreshAllSettingStates();
+    }
+
+    private static void SetControlEnabled(FrameworkElement element, bool enabled)
+    {
+        if (element is Control control)
+        {
+            control.IsEnabled = enabled;
+        }
+        else if (element is Panel panel)
+        {
+            foreach (var child in panel.Children)
+            {
+                if (child is FrameworkElement fe) SetControlEnabled(fe, enabled);
+            }
+        }
+    }
+
+    private string SettingValue(string key, string fallback = "") =>
+        _settingValues.TryGetValue(key, out var v) ? v : fallback;
+
+    private bool SettingBool(string key, bool fallback = false)
+    {
+        if (!_settingValues.TryGetValue(key, out var v)) return fallback;
+        return v is "true" or "1" or "yes";
+    }
+
+    private double SettingNumber(string key, double fallback) =>
+        _settingValues.TryGetValue(key, out var v)
+        && double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var num)
+            ? num
+            : fallback;
+
+    private string? GetDisabledReason(string key)
+    {
+        var micOn = SettingValue("microphone_mode", "off") == "on";
+        var monitorOn = SettingBool("monitor_enabled", false);
+        var reconnectOn = SettingBool("reconnect_enabled", true);
+        var recoveryOn = SettingBool("audio_recovery_enabled", true);
+        var mono = SettingValue("audio_mode", "stereo") == "mono";
+
+        return key switch
+        {
+            "microphone_quality" or "microphone_target" or "microphone_gain" when !micOn
+                => Loc.T("settings.disabled_mic_off"),
+            "monitor_source" or "monitor_mode" or "monitor_gain" when !monitorOn
+                => Loc.T("settings.disabled_monitor_off"),
+            "reconnect_interval_s" or "reconnect_window_min" when !reconnectOn
+                => Loc.T("settings.disabled_reconnect_off"),
+            "audio_recovery_interval_s" or "audio_recovery_window_min" when !recoveryOn
+                => Loc.T("settings.disabled_recovery_off"),
+            "idle_timeout_min" when micOn
+                => Loc.T("settings.disabled_idle_mic_on"),
+            "swap_channels" when mono
+                => Loc.T("settings.disabled_swap_mono"),
+            _ => null,
+        };
+    }
+
+    private static bool NumbersDiffer(string configured, double active, double tolerance = 0.05) =>
+        double.TryParse(configured, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+            && Math.Abs(parsed - active) > tolerance;
+
+    private static string PresetDisplayName(string preset) => preset switch
+    {
+        "range" => Loc.T("choice.range"),
+        "google" => Loc.T("choice.google"),
+        "custom" => Loc.T("choice.custom"),
+        _ => preset,
+    };
+
+    private string FormatActiveValueForPresetKnob(string key, ActiveStreamSnapshot stream) => key switch
+    {
+        "rate_hz" => $"{stream.RateHz} Hz",
+        "frame_ms" => $"{stream.FrameMs:0.#} ms",
+        "octets" => $"{stream.Octets} B",
+        "phy" => stream.ActualPhy is { } p
+            ? (stream.PhyMatched ? $"{p} ✓" : $"{p} (⚠ requested {stream.RequestedPhy})")
+            : stream.RequestedPhy,
+        "retransmissions" => stream.Ft is { } ft ? $"RTN {stream.Retransmissions} (FT={ft}, NSE={stream.Nse})" : $"RTN {stream.Retransmissions}",
+        "max_latency_ms" => stream.ActualTransportLatencyMs is { } actualMs
+            ? $"{actualMs:0.#} ms (≤{stream.MaxLatencyMs} ms)"
+            : $"≤{stream.MaxLatencyMs} ms",
+        "presentation_delay_ms" => $"{stream.PresentationDelayMs:0.#} ms",
+        _ => "",
+    };
+
+    private bool CheckUnapplied(string key, out string activeDisplay, out bool isAdapterScope)
+    {
+        activeDisplay = "";
+        isAdapterScope = false;
+        if (_activeState is not { } state) return false;
+
+        if (key == "command_style")
+        {
+            if (state.AdapterOn && !string.IsNullOrEmpty(state.CommandStyle))
+            {
+                var configured = SettingValue("command_style", "class-device");
+                if (!string.Equals(configured, state.CommandStyle, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = state.CommandStyle;
+                    isAdapterScope = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if (!state.Connected) return false;
+
+        if (state.Acl is { } acl)
+        {
+            switch (key)
+            {
+                case "acl_phy":
+                {
+                    var configured = SettingValue("acl_phy", "auto");
+                    if (!string.Equals(configured, acl.RequestedPhy, StringComparison.OrdinalIgnoreCase))
+                    {
+                        activeDisplay = acl.TxPhy is not null && acl.RxPhy is not null
+                            ? $"TX {acl.TxPhy} / RX {acl.RxPhy} ({acl.RequestedPhy})"
+                            : acl.RequestedPhy;
+                        return true;
+                    }
+                    return false;
+                }
+                case "link_timeout_s":
+                {
+                    var configured = SettingValue("link_timeout_s", "10");
+                    if (NumbersDiffer(configured, acl.ConfiguredLinkTimeoutS, 0.5))
+                    {
+                        activeDisplay = acl.TimeoutMs is { } ms
+                            ? $"{acl.ConfiguredLinkTimeoutS} s (ACL {ms / 1000.0:0.#} s)"
+                            : $"{acl.ConfiguredLinkTimeoutS} s";
+                        return true;
+                    }
+                    return false;
+                }
+                case "idle_link_latency":
+                {
+                    var configured = SettingValue("idle_link_latency", "0");
+                    if (NumbersDiffer(configured, acl.ConfiguredIdleLinkLatency, 0.5))
+                    {
+                        activeDisplay = acl.Latency is { } lat
+                            ? $"{acl.ConfiguredIdleLinkLatency} (ACL {lat})"
+                            : $"{acl.ConfiguredIdleLinkLatency}";
+                        return true;
+                    }
+                    return false;
+                }
+                case "multipoint_yield_enabled":
+                {
+                    if (SettingBool("multipoint_yield_enabled", true) != acl.MultipointYieldEnabled)
+                    {
+                        activeDisplay = Loc.T(acl.MultipointYieldEnabled ? "common.on" : "common.off");
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+
+        if (state.Stream is not { } stream) return false;
+
+        switch (key)
+        {
+            case "preset":
+            {
+                var configuredPreset = SettingValue("preset", "range");
+                // Switching to Custom never changes the headphones on its own:
+                // each individual stream knob (rate, frame, octets, PHY, RTN,
+                // max latency, presentation delay) compares itself directly
+                // against the active stream and only turns red if it truly differs.
+                if (string.Equals(configuredPreset, "custom", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                if (string.Equals(configuredPreset, stream.Preset, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                // Switching from Custom (or another preset) to Range / Google:
+                // only mark unapplied if the target preset would actually change
+                // at least one real stream parameter compared to what is running.
+                var targetIsRange = string.Equals(configuredPreset, "range", StringComparison.OrdinalIgnoreCase);
+                var expectedPhy = targetIsRange ? "1M" : "2M";
+                var isGame = string.Equals(SettingValue("audio_context", "media"), "game", StringComparison.OrdinalIgnoreCase);
+                var expectedOctets = (isGame || targetIsRange) ? 100 : 120;
+                var activePhy = stream.ActualPhy ?? stream.RequestedPhy;
+                var wouldChange =
+                    !string.Equals(activePhy, expectedPhy, StringComparison.OrdinalIgnoreCase)
+                    || stream.RateHz != 48000
+                    || Math.Abs(stream.FrameMs - 10.0) > 0.1
+                    || stream.Octets != expectedOctets
+                    || (targetIsRange && (stream.Retransmissions > 7 || stream.MaxLatencyMs > 75));
+                if (wouldChange)
+                {
+                    activeDisplay = PresetDisplayName(stream.Preset);
+                    return true;
+                }
+                return false;
+            }
+            case "audio_context":
+                if (!string.Equals(SettingValue("audio_context", "media"), stream.AudioContext, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = stream.AudioContext == "game" ? Loc.T("choice.context_game") : Loc.T("choice.context_media");
+                    return true;
+                }
+                return false;
+            case "audio_mode":
+                if (!string.Equals(SettingValue("audio_mode", "stereo"), stream.AudioMode, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = stream.AudioMode == "mono" ? Loc.T("choice.mono") : Loc.T("choice.stereo");
+                    return true;
+                }
+                return false;
+            case "playback_source":
+            {
+                var configured = SettingValue("playback_source", "");
+                if (!string.IsNullOrEmpty(configured) && !string.Equals(configured, stream.PlaybackSource, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = string.IsNullOrEmpty(stream.PlaybackSource) ? "default" : stream.PlaybackSource;
+                    return true;
+                }
+                return false;
+            }
+            case "microphone_mode":
+                if (!string.Equals(SettingValue("microphone_mode", "off"), stream.MicrophoneMode, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = stream.MicrophoneMode == "on" ? Loc.T("choice.mic_on") : Loc.T("choice.mic_off");
+                    return true;
+                }
+                return false;
+            case "microphone_quality":
+                if (stream.MicrophoneMode == "on" && !string.Equals(SettingValue("microphone_quality", "balanced"), stream.MicrophoneQuality, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = stream.MicrophoneQuality;
+                    return true;
+                }
+                return false;
+            case "microphone_target":
+                if (stream.MicrophoneMode == "on" && !string.Equals(SettingValue("microphone_target", "none"), stream.MicrophoneTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = stream.MicrophoneTarget;
+                    return true;
+                }
+                return false;
+            case "idle_timeout_min":
+                if (stream.MicrophoneMode != "on"
+                    && double.TryParse(stream.IdleTimeoutMin, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var activeIdle)
+                    && NumbersDiffer(SettingValue("idle_timeout_min", "0.167"), activeIdle, 0.05))
+                {
+                    activeDisplay = $"{activeIdle:0.##} min";
+                    return true;
+                }
+                return false;
+            case "rate_hz":
+                if (_customPreset && NumbersDiffer(SettingValue("rate_hz", "48000"), stream.RateHz, 1.0))
+                {
+                    activeDisplay = $"{stream.RateHz} Hz";
+                    return true;
+                }
+                return false;
+            case "frame_ms":
+                if (_customPreset && NumbersDiffer(SettingValue("frame_ms", "10"), stream.FrameMs, 0.1))
+                {
+                    activeDisplay = $"{stream.FrameMs:0.#} ms";
+                    return true;
+                }
+                return false;
+            case "octets":
+                if (_customPreset && NumbersDiffer(SettingValue("octets", "120"), stream.Octets, 0.5))
+                {
+                    activeDisplay = $"{stream.Octets} B";
+                    return true;
+                }
+                return false;
+            case "phy":
+                if (_customPreset && !string.Equals(SettingValue("phy", "1M"), stream.ActualPhy ?? stream.RequestedPhy, StringComparison.OrdinalIgnoreCase))
+                {
+                    activeDisplay = stream.ActualPhy ?? stream.RequestedPhy;
+                    return true;
+                }
+                return false;
+            case "retransmissions":
+                if (_customPreset && NumbersDiffer(SettingValue("retransmissions", "13"), stream.Retransmissions, 0.5))
+                {
+                    activeDisplay = $"{stream.Retransmissions}";
+                    return true;
+                }
+                return false;
+            case "max_latency_ms":
+                if (_customPreset && NumbersDiffer(SettingValue("max_latency_ms", "95"), stream.MaxLatencyMs, 0.5))
+                {
+                    activeDisplay = stream.ActualTransportLatencyMs is { } actualMs
+                        ? $"{actualMs:0.#} ms (≤{stream.MaxLatencyMs} ms)"
+                        : $"{stream.MaxLatencyMs} ms";
+                    return true;
+                }
+                return false;
+            case "presentation_delay_ms":
+                if (_customPreset && NumbersDiffer(SettingValue("presentation_delay_ms", "40"), stream.PresentationDelayMs, 0.5))
+                {
+                    activeDisplay = $"{stream.PresentationDelayMs:0.#} ms";
+                    return true;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private string? BuildCustomQosInteractionNote(string key, out Microsoft.UI.Xaml.Media.Brush brush)
+    {
+        brush = Brush("SystemFillColorCautionBrush");
+        if (!_customPreset) return null;
+
+        var phyStr = SettingValue("phy", "2M");
+        var is1M = string.Equals(phyStr, "1M", StringComparison.OrdinalIgnoreCase);
+        var frameMs = SettingNumber("frame_ms", 10.0);
+        var octets = (int)Math.Round(SettingNumber("octets", 120.0));
+        var rtn = (int)Math.Round(SettingNumber("retransmissions", 13.0));
+        var maxLat = (int)Math.Round(SettingNumber("max_latency_ms", 95.0));
+        var presDelay = SettingNumber("presentation_delay_ms", 40.0);
+        var cisCount = SettingValue("audio_mode", "stereo") == "mono" ? 1 : 2;
+
+        if (key == "max_latency_ms" && _qosMaxTransportMs is { } maxHeadset && maxLat > maxHeadset)
+        {
+            brush = Brush("SystemFillColorCriticalBrush");
+            return Loc.T("settings.qos_headset_transport_exceeded", maxHeadset);
+        }
+
+        if (key == "presentation_delay_ms" && _qosMinDelayUs is { } minUs && _qosMaxDelayUs is { } maxUs)
+        {
+            var minMs = minUs / 1000.0;
+            var maxMs = maxUs / 1000.0;
+            if (presDelay < minMs - 0.1 || presDelay > maxMs + 0.1)
+            {
+                brush = Brush("SystemFillColorCriticalBrush");
+                return Loc.T("settings.qos_headset_delay_out_of_range", $"{minMs:0.#}", $"{maxMs:0.#}");
+            }
+        }
+
+        if (key is "max_latency_ms" or "retransmissions" or "phy")
+        {
+            var intervalUs = (int)Math.Round(Math.Max(5.0, frameMs) * 1000.0);
+            var singleUs = is1M ? 520 + octets * 8 : 410 + octets * 4;
+            var groupUs = Math.Max(1, singleUs * cisCount);
+            var pairsPerInterval = Math.Max(1, (intervalUs * 70 / 100) / groupUs);
+            var intervalCeilMs = Math.Max(1, (int)Math.Ceiling(frameMs));
+            var availIntervals = Math.Max(1, maxLat / intervalCeilMs);
+            var estMaxRtn = Math.Max(0, availIntervals * pairsPerInterval - 1);
+            var neededIntervals = Math.Clamp((int)Math.Ceiling((1.0 + rtn) / pairsPerInterval), 1, 10);
+            var recMinLat = neededIntervals <= 1
+                ? Math.Clamp(intervalCeilMs, 5, 100)
+                : Math.Clamp(neededIntervals * intervalCeilMs + 10, 10, 100);
+
+            if (rtn > estMaxRtn && key is "max_latency_ms" or "retransmissions")
+            {
+                return Loc.T("settings.qos_tight_warning", maxLat, phyStr, octets, estMaxRtn, rtn, recMinLat);
+            }
+            if (is1M && rtn >= 8 && maxLat >= 75 && key is "max_latency_ms" or "retransmissions" or "phy")
+            {
+                return Loc.T("settings.qos_1m_airtime_warning", rtn, maxLat);
+            }
+        }
+
+        return null;
+    }
+
+    private void RefreshAllSettingStates()
+    {
+        if (_settingRows.Count == 0) return;
+
+        _unappliedKeys.Clear();
+        var presetAccent = Accent(45, 140, 255);
+        var defaultRowBorder = Brush("CardStrokeColorDefaultBrush");
+        var defaultCardBg = Brush("CardBackgroundFillColorDefaultBrush");
+        var successBrush = Brush("SystemFillColorSuccessBrush");
+        var criticalBrush = Brush("SystemFillColorCriticalBrush");
+        var secondaryBrush = Brush("TextFillColorSecondaryBrush");
+        var unappliedTag = "● " + Loc.T("settings.unapplied");
+        var reconnectTag = "● " + Loc.T("settings.reconnect_required");
+
+        foreach (var (key, row) in _settingRows)
+        {
+            var disabledReason = GetDisabledReason(key);
+            if (disabledReason is not null)
+            {
+                SetControlEnabled(row.Control, false);
+                row.Control.Opacity = 0.48;
+                row.RowBorder.Background = DisabledRowBackgroundBrush;
+                row.RowBorder.BorderBrush = defaultRowBorder;
+                row.RowBorder.BorderThickness = new Thickness(0, 0, 0, 1);
+                row.RowBorder.CornerRadius = new CornerRadius(4);
+                row.RowBorder.Padding = new Thickness(6, 10, 6, 10);
+                row.StateNote.Text = disabledReason;
+                row.StateNote.Foreground = secondaryBrush;
+                row.StateNote.Visibility = Visibility.Visible;
+                if (row.Marker.Text == unappliedTag || row.Marker.Text == reconnectTag)
+                    row.Marker.Opacity = 0;
+                continue;
+            }
+
+            // Preset-governed knobs when an automatic preset (Range / Google) is selected:
+            // muted gray visual cue so it's unmistakable they are governed by the preset,
+            // while remaining clickable so editing automatically switches to Custom.
+            if (PresetControlledKeys.Contains(key) && !_customPreset)
+            {
+                SetControlEnabled(row.Control, true);
+                row.Control.Opacity = 0.72;
+                row.RowBorder.Background = PresetGovernedBackgroundBrush;
+                row.RowBorder.BorderBrush = PresetGovernedBorderBrush;
+                row.RowBorder.BorderThickness = new Thickness(1);
+                row.RowBorder.CornerRadius = new CornerRadius(6);
+                row.RowBorder.Padding = new Thickness(8, 8, 8, 8);
+                if (row.Marker.Text == unappliedTag || row.Marker.Text == reconnectTag)
+                    row.Marker.Opacity = 0;
+
+                var presetLabel = PresetDisplayName(SettingValue("preset", "range"));
+                if (_activeState?.Stream is { } activeStream)
+                {
+                    var activeVal = FormatActiveValueForPresetKnob(key, activeStream);
+                    if (key == "phy" && !activeStream.PhyMatched && activeStream.ActualPhy is { } badPhy)
+                    {
+                        row.RowBorder.BorderBrush = UnappliedBorderBrush;
+                        row.RowBorder.BorderThickness = new Thickness(1.5);
+                        row.RowBorder.Background = UnappliedBackgroundBrush;
+                        row.StateNote.Text = Loc.T("settings.active_phy_mismatch", activeStream.RequestedPhy, badPhy);
+                        row.StateNote.Foreground = criticalBrush;
+                    }
+                    else
+                    {
+                        row.StateNote.Text = Loc.T("settings.preset_governed", presetLabel, activeVal);
+                        row.StateNote.Foreground = key == "phy" && activeStream.PhyMatched ? successBrush : secondaryBrush;
+                    }
+                }
+                else
+                {
+                    row.StateNote.Text = Loc.T("settings.preset_governed_idle", presetLabel);
+                    row.StateNote.Foreground = secondaryBrush;
+                }
+                row.StateNote.Visibility = Visibility.Visible;
+                continue;
+            }
+
+            SetControlEnabled(row.Control, true);
+            row.Control.Opacity = 1.0;
+
+            if (CheckUnapplied(key, out var activeDisplay, out var isAdapterScope))
+            {
+                _unappliedKeys.Add(key);
+                row.RowBorder.BorderBrush = UnappliedBorderBrush;
+                row.RowBorder.BorderThickness = new Thickness(1.5);
+                row.RowBorder.CornerRadius = new CornerRadius(row.IsPresetCard ? 8 : 7);
+                row.RowBorder.Background = UnappliedBackgroundBrush;
+                row.RowBorder.Padding = row.IsPresetCard
+                    ? new Thickness(10, 6, 10, 6)
+                    : new Thickness(8, 10, 8, 10);
+                row.Marker.Text = unappliedTag;
+                row.Marker.Foreground = criticalBrush;
+                row.Marker.Opacity = 1;
+                row.StateNote.Text = Loc.T(
+                    isAdapterScope ? "settings.unapplied_adapter" : "settings.unapplied_active",
+                    activeDisplay);
+                row.StateNote.Foreground = criticalBrush;
+                row.StateNote.Visibility = Visibility.Visible;
+                continue;
+            }
+
+            // Applied / matching / disconnected state: restore clean border.
+            if (row.IsPresetCard)
+            {
+                row.RowBorder.BorderBrush = presetAccent;
+                row.RowBorder.BorderThickness = new Thickness(1);
+                row.RowBorder.CornerRadius = new CornerRadius(8);
+                row.RowBorder.Background = defaultCardBg;
+                row.RowBorder.Padding = new Thickness(10, 6, 10, 6);
+            }
+            else
+            {
+                row.RowBorder.BorderBrush = defaultRowBorder;
+                row.RowBorder.BorderThickness = new Thickness(0, 0, 0, 1);
+                row.RowBorder.CornerRadius = new CornerRadius(0);
+                row.RowBorder.Background = TransparentBrush;
+                row.RowBorder.Padding = new Thickness(0, 10, 0, 10);
+            }
+            if (row.Marker.Text == unappliedTag || row.Marker.Text == reconnectTag)
+                row.Marker.Opacity = 0;
+
+            // Live hardware-verified notes & Custom QoS interaction warnings.
+            string? noteText = null;
+            Microsoft.UI.Xaml.Media.Brush noteBrush = secondaryBrush;
+            var hardwareMismatch = false;
+
+            if (key == "phy" && _activeState?.Stream is { } phyStream && phyStream.ActualPhy is { } actPhy)
+            {
+                if (phyStream.PhyMatched)
+                {
+                    noteText = Loc.T("settings.active_phy_ok", actPhy);
+                    noteBrush = successBrush;
+                }
+                else
+                {
+                    noteText = Loc.T("settings.active_phy_mismatch", phyStream.RequestedPhy, actPhy);
+                    noteBrush = criticalBrush;
+                    hardwareMismatch = true;
+                }
+            }
+            else if (key == "acl_phy" && _activeState?.Acl is { } aclState && aclState.TxPhy is not null && aclState.RxPhy is not null)
+            {
+                if (aclState.RequestedPhy == "auto")
+                {
+                    noteText = Loc.T("settings.active_acl_phy_auto", aclState.TxPhy, aclState.RxPhy);
+                    noteBrush = secondaryBrush;
+                }
+                else if (aclState.PhyMatched)
+                {
+                    noteText = Loc.T("settings.active_acl_phy_ok", aclState.TxPhy, aclState.RxPhy);
+                    noteBrush = successBrush;
+                }
+                else
+                {
+                    noteText = Loc.T("settings.active_acl_phy_mismatch", aclState.RequestedPhy, aclState.TxPhy, aclState.RxPhy);
+                    noteBrush = criticalBrush;
+                    hardwareMismatch = true;
+                }
+            }
+            else if (key == "max_latency_ms" && _activeState?.Stream is { } latStream && latStream.ActualTransportLatencyMs is { } actualLat)
+            {
+                noteText = Loc.T("settings.active_transport_info",
+                    $"{actualLat:0.##}", latStream.MaxLatencyMs, latStream.Ft?.ToString() ?? "?", latStream.Nse?.ToString() ?? "?", latStream.Packing);
+                noteBrush = secondaryBrush;
+            }
+            else if (key is "link_timeout_s" or "idle_link_latency" && _activeState?.Acl is { } timingAcl
+                     && timingAcl.IntervalMs is { } intMs && timingAcl.TimeoutMs is { } toutMs)
+            {
+                noteText = Loc.T("settings.active_acl_timing", $"{intMs:0.##}", timingAcl.Latency ?? 0, $"{toutMs / 1000.0:0.#}");
+                noteBrush = secondaryBrush;
+            }
+            else if (key == "preset" && _activeState?.Stream is { } pStream && pStream.ActualPhy is { } pPhy)
+            {
+                noteText = _activeConfigurationText != "—"
+                    ? _activeConfigurationText
+                    : $"{PresetDisplayName(pStream.Preset)} · PHY {pPhy}";
+                noteBrush = pStream.PhyMatched ? successBrush : criticalBrush;
+                hardwareMismatch = !pStream.PhyMatched;
+            }
+
+            if (BuildCustomQosInteractionNote(key, out var qosBrush) is { } qosNote)
+            {
+                noteText = noteText is null ? qosNote : $"{noteText}\n{qosNote}";
+                noteBrush = qosBrush;
+            }
+
+            if (hardwareMismatch)
+            {
+                row.RowBorder.BorderBrush = UnappliedBorderBrush;
+                row.RowBorder.BorderThickness = new Thickness(1.5);
+                row.RowBorder.CornerRadius = new CornerRadius(row.IsPresetCard ? 8 : 7);
+                row.RowBorder.Background = UnappliedBackgroundBrush;
+                if (!row.IsPresetCard) row.RowBorder.Padding = new Thickness(8, 10, 8, 10);
+            }
+
+            if (!string.IsNullOrEmpty(noteText))
+            {
+                row.StateNote.Text = noteText;
+                row.StateNote.Foreground = noteBrush;
+                row.StateNote.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                row.StateNote.Text = "";
+                row.StateNote.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        // Keep top SettingsNotice synchronized with the exact count of red-outlined unapplied settings.
+        if (_reconnectNoticeOwned) return;
+        if (SettingsNotice.IsOpen && SettingsNotice.Severity == InfoBarSeverity.Error) return;
+
+        if (_unappliedKeys.Count > 0)
+        {
+            var onlyAdapter = _unappliedKeys.All(k => k == "command_style");
+            var needsAcl = _unappliedKeys.Any(RequiresFullAclReconnect);
+            SettingsNotice.Severity = InfoBarSeverity.Warning;
+            SettingsNotice.Title = "";
+            if (onlyAdapter)
+            {
+                SettingsNotice.Message = Loc.T("settings.unapplied_banner_adapter", _unappliedKeys.Count);
+                SettingsNotice.ActionButton = null;
+            }
+            else if (needsAcl)
+            {
+                SettingsNotice.Message = Loc.T("settings.unapplied_banner_acl", _unappliedKeys.Count);
+                var btn = new Button { Content = Loc.T("settings.reconnect") };
+                btn.Click += ReconnectClicked;
+                SettingsNotice.ActionButton = btn;
+            }
+            else
+            {
+                SettingsNotice.Message = Loc.T("settings.unapplied_banner_stream", _unappliedKeys.Count);
+                var btn = new Button { Content = Loc.T("settings.apply_stream") };
+                btn.Click += ReconnectClicked;
+                SettingsNotice.ActionButton = btn;
+            }
+            SettingsNotice.IsOpen = true;
+            _unappliedBannerOwned = true;
+        }
+        else if (_unappliedBannerOwned)
+        {
+            _unappliedBannerOwned = false;
+            SettingsNotice.ActionButton = null;
+            SettingsNotice.IsOpen = false;
+        }
     }
 
     private async Task ReconnectAfterDelay(string address)
@@ -4255,10 +6256,127 @@ public sealed partial class MainWindow : Window
         // Keep only a short guard for firmware that resumes advertising on the
         // next connection event rather than immediately.
         await Task.Delay(TimeSpan.FromMilliseconds(350));
-        if (_connectedAddress is not null) return;
+        if (_connectedAddress is not null || !_adapterOn || _exitRequested || _quitting || _disconnecting) return;
+        foreach (var row in _paired) if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
+        foreach (var row in _found) if (row.Connecting) row.ApplyFrom(row.With(connecting: false));
         Update(address, row => row.With(connecting: true));
         Busy.IsActive = true;
         Send("connect", new() { ["address"] = address });
+    }
+
+    private const int GWLP_WNDPROC = -4;
+    private const uint WM_QUERYENDSESSION = 0x0011;
+    private const uint WM_ENDSESSION = 0x0016;
+    private const int SW_SHOW = 5;
+    private const int SW_RESTORE = 9;
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
+    private static readonly IntPtr HWND_NOTOPMOST = new(-2);
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_SHOWWINDOW = 0x0040;
+
+    private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    private WndProcDelegate? _wndProcDelegate;
+    private IntPtr _prevWndProc;
+
+    private void InstallSessionEndHook()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == IntPtr.Zero || _prevWndProc != IntPtr.Zero) return;
+        _wndProcDelegate = WindowProc;
+        _prevWndProc = SetWindowLongPtr(hwnd, GWLP_WNDPROC, Marshal.GetFunctionPointerForDelegate(_wndProcDelegate));
+    }
+
+    private IntPtr WindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        if (msg == WM_QUERYENDSESSION)
+        {
+            return new IntPtr(1);
+        }
+        if (msg == WM_ENDSESSION && wParam != IntPtr.Zero)
+        {
+            _exitRequested = true;
+            _agent?.Dispose();
+        }
+        return _prevWndProc != IntPtr.Zero
+            ? CallWindowProc(_prevWndProc, hWnd, msg, wParam, lParam)
+            : IntPtr.Zero;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", EntryPoint = "CallWindowProcW")]
+    private static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    /// <summary>
+    /// Intercepts mouse wheel events on the control's inner template root before
+    /// they bubble up to Slider, NumberBox, or closed ComboBox class handlers,
+    /// and forwards the scroll delta to the enclosing ScrollViewer.
+    /// </summary>
+    private static void SuppressWheelEdit(Control control)
+    {
+        UIElement? hookedRoot = null;
+        PointerEventHandler handler = (_, e) =>
+        {
+            if (control is ComboBox { IsDropDownOpen: true })
+            {
+                return;
+            }
+
+            e.Handled = true;
+            var delta = e.GetCurrentPoint(control).Properties.MouseWheelDelta;
+            if (delta != 0 && FindParentScrollViewer(control) is { } scroller)
+            {
+                var next = Math.Clamp(scroller.VerticalOffset - delta, 0.0, scroller.ScrollableHeight);
+                scroller.ChangeView(null, next, null, disableAnimation: false);
+            }
+        };
+
+        void TryHook()
+        {
+            if (VisualTreeHelper.GetChildrenCount(control) <= 0) return;
+            if (VisualTreeHelper.GetChild(control, 0) is not UIElement root || ReferenceEquals(root, hookedRoot))
+            {
+                return;
+            }
+            hookedRoot?.RemoveHandler(UIElement.PointerWheelChangedEvent, handler);
+            hookedRoot = root;
+            root.AddHandler(UIElement.PointerWheelChangedEvent, handler, handledEventsToo: true);
+        }
+
+        control.Loaded += (_, _) => TryHook();
+        control.SizeChanged += (_, _) => TryHook();
+    }
+
+    private static ScrollViewer? FindParentScrollViewer(DependencyObject? element)
+    {
+        var current = element;
+        while (current is not null)
+        {
+            current = VisualTreeHelper.GetParent(current);
+            if (current is ScrollViewer scroller &&
+                scroller.VerticalScrollBarVisibility != ScrollBarVisibility.Disabled)
+            {
+                return scroller;
+            }
+        }
+        return null;
     }
 }
 

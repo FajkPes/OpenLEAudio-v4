@@ -19,16 +19,16 @@ def main():
     archive = root / f"{name}.zip"
     if destination.exists() or archive.exists():
         raise FileExistsError("Package output already exists; choose or archive the previous output first.")
-    for required in ["OpenLEAudio4.exe", "OpenLEAudio4.dll", "OpenLEAudio4.Client.exe",
-                     "OpenLEAudio4.pri", "OpenLEAudio4.deps.json", "OpenLEAudio4.runtimeconfig.json"]:
+    for required in ["OpenLEAudio5.exe", "OpenLEAudio5.dll", "OpenLEAudio5.Client.exe",
+                     "OpenLEAudio5.pri", "OpenLEAudio5.deps.json", "OpenLEAudio5.runtimeconfig.json"]:
         if not (app / required).is_file():
             raise FileNotFoundError(f"Incomplete application stage: {required}")
     expected_core = root / "dev/core/target/release/OpenLEAudio_Client.exe"
-    if hashlib.sha256((app / "OpenLEAudio4.Client.exe").read_bytes()).digest() != hashlib.sha256(expected_core.read_bytes()).digest():
+    if hashlib.sha256((app / "OpenLEAudio5.Client.exe").read_bytes()).digest() != hashlib.sha256(expected_core.read_bytes()).digest():
         raise ValueError("Staged core does not match the current release build.")
 
     destination.mkdir(parents=True)
-    shutil.copytree(app, destination / "OpenLEAudio4",
+    shutil.copytree(app, destination / "OpenLEAudio5",
                     ignore=shutil.ignore_patterns("*.pdb", "*.lib", "*.exp", "logs"))
     release = root / "release"
     # Explicit allowlist keeps rollback JSON, cached installers and private state out.

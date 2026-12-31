@@ -82,7 +82,12 @@ pub fn plan(settings: &Settings, capabilities: &AudioCapabilities, prefer_single
         // chooses the codec; how hard the radio works to deliver it is a
         // separate decision and the user is allowed to make it.
         let mut plan = plan;
-        if chosen == "range" { plan.qos.phy = 0x01; }
+        if chosen == "range" {
+            plan.qos.phy = 0x01;
+            plan.qos.retransmission_number = 6;
+            plan.qos.max_transport_latency_ms = 60;
+            plan.qos.presentation_delay_us = 40_000;
+        }
         let preset_label = if chosen == "range" { format!("Range / 1M - {preset_label}") } else { preset_label };
 
         // Exactly what Windows does, and nothing else. The experimental
@@ -160,22 +165,124 @@ pub fn validate(plan: &StreamPlan) -> Result<(),String> {
         }
     }
 
+    /// Approximate airtime of one CIS subevent (packet + T_IFS + empty ACK + T_MSS).
+    fn cis_airtime_us(max_sdu_size: u16, phy: u8) -> u64 {
+        let payload = max_sdu_size as u64;
+        if phy == 0x01 {
+            520 + payload * 8
+        } else {
+            410 + payload * 4
+        }
+    }
+
+    /// Computes the minimum transport latency ceiling so Flush_Timeout (FT) can
+    /// actually span enough ISO intervals to schedule `rtn` retransmissions.
+    pub fn minimum_transport_latency_ms(
+        sdu_interval_us: u32,
+        max_sdu_size: u16,
+        phy: u8,
+        rtn: u8,
+    ) -> u16 {
+        let interval_us = sdu_interval_us.max(5_000) as u64;
+        let pair_us = cis_airtime_us(max_sdu_size, phy).saturating_mul(2).max(1);
+        let pairs_per_interval = ((interval_us * 70 / 100) / pair_us).max(1) as u32;
+        let total_transmissions = 1u32 + rtn as u32;
+        let needed_intervals = total_transmissions.div_ceil(pairs_per_interval).clamp(1, 10);
+        let interval_ms = (sdu_interval_us as f32 / 1000.0).ceil() as u16;
+        if needed_intervals <= 1 {
+            interval_ms.clamp(5, 100)
+        } else {
+            (needed_intervals as u16 * interval_ms + 10).clamp(10, 100)
+        }
+    }
+
+    /// Result of checking how custom QoS parameters interact with each other.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct QosInteractionAnalysis {
+        pub estimated_max_rtn: u8,
+        pub recommended_min_latency_ms: u16,
+        pub worst_case_airtime_pct: u8,
+        pub warning: Option<String>,
+    }
+
+    /// Evaluates whether `max_latency_ms`, `rtn`, `phy`, and `max_sdu_size` can
+    /// actually achieve the requested retransmission count or risk starving ACL.
+    /// Never mutates the caller's chosen settings; purely diagnostic.
+    pub fn analyze_qos_interaction(
+        sdu_interval_us: u32,
+        max_sdu_size: u16,
+        phy: u8,
+        rtn: u8,
+        max_latency_ms: u16,
+        cis_count: usize,
+    ) -> QosInteractionAnalysis {
+        let interval_us = sdu_interval_us.max(5_000) as u64;
+        let cis_n = (cis_count as u64).max(1);
+        let group_subevent_us = cis_airtime_us(max_sdu_size, phy).saturating_mul(cis_n).max(1);
+        let pairs_per_interval = ((interval_us * 70 / 100) / group_subevent_us).max(1) as u32;
+        let interval_ms = (sdu_interval_us as f32 / 1000.0).ceil().max(1.0) as u32;
+        let available_intervals = (u32::from(max_latency_ms) / interval_ms).max(1);
+        let estimated_max_rtn = available_intervals
+            .saturating_mul(pairs_per_interval)
+            .saturating_sub(1)
+            .min(255) as u8;
+        let recommended_min_latency_ms =
+            minimum_transport_latency_ms(sdu_interval_us, max_sdu_size, phy, rtn);
+
+        // Estimate worst-case airtime fraction when a single interval carries
+        // both initial transmissions plus retries on all active CISes.
+        let active_subevents = (1u64 + u64::from(rtn)).min(pairs_per_interval as u64 + 1);
+        let worst_case_airtime_pct = ((group_subevent_us.saturating_mul(active_subevents) * 100)
+            / interval_us)
+            .min(100) as u8;
+
+        let phy_label = crate::hci::phy_name(phy);
+        let warning = if rtn > estimated_max_rtn {
+            Some(format!(
+                "Max latency {max_latency_ms} ms on {phy_label} ({max_sdu_size} B, {cis_n} CIS) fits roughly RTN <= {estimated_max_rtn} (requested RTN {rtn}; full RTN {rtn} would need ~{recommended_min_latency_ms} ms)."
+            ))
+        } else if phy == 0x01 && rtn >= 8 && max_latency_ms >= 75 {
+            Some(format!(
+                "1M PHY with RTN {rtn} and {max_latency_ms} ms latency can saturate airtime during fades and starve ACL keepalives; RTN 4-6 with 50-60 ms is usually steadier at range."
+            ))
+        } else {
+            None
+        };
+
+        QosInteractionAnalysis {
+            estimated_max_rtn,
+            recommended_min_latency_ms,
+            worst_case_airtime_pct,
+            warning,
+        }
+    }
+
     fn custom_qos(settings: &Settings) -> crate::bap::QosConfiguration {
         use crate::bap::QosConfiguration;
 
         let codec = custom_codec(settings);
+        let interval = codec.frame_duration.microseconds();
+        let phy = match settings.get("phy") {
+            Some("1M") => 0x01,
+            _ => 0x02,
+        };
+        let octets = codec.octets_per_frame;
+        let rtn = settings.number("retransmissions").unwrap_or(13.0) as u8;
+        let min_protocol_ms = (interval as f32 / 1000.0).ceil() as u16;
+        // Never silently raise the user's max_latency_ms in Custom mode:
+        // pass the exact configured ceiling to the controller and report any
+        // RTN/latency interaction honestly in logs and Settings UI.
+        let latency = (settings.number("max_latency_ms").unwrap_or(95.0) as u16)
+            .max(min_protocol_ms);
 
         QosConfiguration {
-            sdu_interval_us: codec.frame_duration.microseconds(),
+            sdu_interval_us: interval,
             framing: 0,
             // 1M takes more airtime; actual range depends on both radios.
-            phy: match settings.get("phy") {
-                Some("1M") => 0x01,
-                _ => 0x02,
-            },
-            max_sdu: codec.octets_per_frame,
-            retransmission_number: settings.number("retransmissions").unwrap_or(2.0) as u8,
-            max_transport_latency_ms: settings.number("max_latency_ms").unwrap_or(20.0) as u16,
+            phy,
+            max_sdu: octets,
+            retransmission_number: rtn,
+            max_transport_latency_ms: latency,
             presentation_delay_us: (settings.number("presentation_delay_ms").unwrap_or(40.0)
                 * 1000.0) as u32,
         }
@@ -202,5 +309,29 @@ mod range_regressions {
   assert_eq!(plan.qos.phy,1);
   assert_eq!(plan.ase_ids.len(),2);
   assert!(label.starts_with("Range"));
+ }
+ #[test] fn custom_respects_user_latency_and_reports_rtn_interaction() {
+  let caps = crate::stream::synthetic_capabilities(false, 2);
+  let mut settings = Settings::defaults();
+  settings.set("preset", "custom");
+  settings.set("phy", "1M");
+  settings.set("octets", "120");
+  settings.set("frame_ms", "10");
+  settings.set("retransmissions", "13");
+  settings.set("max_latency_ms", "20");
+  let (plan, _) = plan(&settings, &caps, false).unwrap();
+  // Custom mode must never silently override the user's max_latency_ms.
+  assert_eq!(plan.qos.max_transport_latency_ms, 20);
+  let analysis = analyze_qos_interaction(
+      plan.qos.sdu_interval_us,
+      plan.qos.max_sdu,
+      plan.qos.phy,
+      plan.qos.retransmission_number,
+      plan.qos.max_transport_latency_ms,
+      plan.cis_count(),
+  );
+  assert!(analysis.recommended_min_latency_ms >= 75, "expected recommendation >= 75 ms, got {} ms", analysis.recommended_min_latency_ms);
+  assert!(analysis.estimated_max_rtn < 13);
+  assert!(analysis.warning.is_some());
  }
 }

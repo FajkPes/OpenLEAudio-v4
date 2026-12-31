@@ -21,6 +21,8 @@ def main():
             ("malformed input followed by quit",
              '\n1\nfalse\n"text"\n[]\nnull\n{broken\n{"cmd":"settings"}\n{"cmd":"quit"}\n'),
             ("malformed input followed by EOF", '1\n[]\n{"cmd":"unknown"}\n'),
+            ("rapid stop and disconnect when idle",
+             '{"cmd":"settings"}\n{"cmd":"stop"}\n{"cmd":"disconnect"}\n{"cmd":"stop"}\n{"cmd":"disconnect"}\n{"cmd":"quit"}\n'),
         ]
         for label, payload in scenarios:
             result = subprocess.run([str(args.agent.resolve())], input=payload, text=True,
